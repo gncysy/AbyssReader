@@ -22,5 +22,6 @@
     "baseUrl": "."
   },
   "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.vue", "engine/**/*.ts"],
+  "exclude": ["src/workers/**/*"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }
