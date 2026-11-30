@@ -26,13 +26,23 @@ export interface UrlOption {
 }
 
 /**
- * 把 JS 执行结果转成字符串。
- * - null / undefined → ''
- * - string → 原样
- * - number / boolean → String()
- * - 对象 / 数组 → JSON.stringify（避免 "[object Object]"）
- * - 其他 → String()
+ * 检查 URL 的 host 部分是否含非法字符（中文、空格、控制字符、& = 等）。
+ * 对齐 Java java.net.URL 对非法 host 抛异常的行为。
+ * JS 的 new URL 会做 IDNA 编码，不抛异常，导致错误域名。
  */
+function hasIllegalHost(url: string): boolean {
+  if (!url) return false
+  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(url)
+  if (!m) return false
+  const hostPort = m[1] || ''
+  // eslint-disable-next-line no-control-regex
+  if (/[^\x00-\x7F]/.test(hostPort)) return true
+  // eslint-disable-next-line no-control-regex
+  if (/[\s\x00-\x1F\x7F]/.test(hostPort)) return true
+  if (/[&=]/.test(hostPort)) return true
+  return false
+}
+
 function formatJsValue(val: unknown): string {
   if (val === null || val === undefined) return ''
   if (typeof val === 'string') return val
@@ -53,16 +63,32 @@ export function resolveUrl(url: string, baseUrl?: string): string {
 
   const relativePathTrim = url.trim()
 
-  if (/^https?:\/\//i.test(relativePathTrim)) return relativePathTrim
-  if (/^\/\//.test(relativePathTrim)) return relativePathTrim
+  if (/^https?:\/\//i.test(relativePathTrim)) {
+    // 绝对 URL：host 非法时返回原串（对齐 Java 抛异常后返回原值）
+    if (hasIllegalHost(relativePathTrim)) return relativePathTrim
+    return relativePathTrim
+  }
+  if (/^\/\//.test(relativePathTrim)) {
+    // 协议相对：host 非法时返回原串
+    if (hasIllegalHost('http:' + relativePathTrim)) return relativePathTrim
+    return relativePathTrim
+  }
   if (/^data:/i.test(relativePathTrim)) return relativePathTrim
   if (relativePathTrim.toLowerCase().startsWith('javascript')) return ''
 
   const commaIndex = baseUrl.indexOf(',')
   const cleanBase = commaIndex === -1 ? baseUrl.trim() : baseUrl.substring(0, commaIndex).trim()
 
+  if (hasIllegalHost(cleanBase)) {
+    // baseUrl 本身非法，返回相对路径原值（避免 new URL 用非法 base）
+    return relativePathTrim
+  }
+
   try {
-    return new URL(relativePathTrim, cleanBase).toString()
+    const result = new URL(relativePathTrim, cleanBase).toString()
+    // 拼接后的 host 若非法，返回原串
+    if (hasIllegalHost(result)) return relativePathTrim
+    return result
   } catch {
     return relativePathTrim
   }
@@ -260,11 +286,9 @@ export async function analyzeUrl(
     urlOption = parseUrlOption(ruleUrlProcessed.substring(paramMatch.index + 1))
   }
 
-  // 修复：data: URL 保持原样，不做 base 拼接、不做查询编码
-  // 对齐 Legado NetworkUtils.getAbsoluteURL：isDataUrl 时直接返回
-  const isDataUrl = /^data:/i.test(urlNoOption.trim())
+  const isData = /^data:/i.test(urlNoOption.trim())
   let url: string
-  if (isDataUrl) {
+  if (isData) {
     url = urlNoOption.trim()
   } else {
     url = resolveUrl(urlNoOption, baseUrl)
@@ -295,7 +319,7 @@ export async function analyzeUrl(
   const serverID = urlOption?.serverID || null
   const webViewDelayTime = Math.max(0, urlOption?.webViewDelayTime || 0)
 
-  if (urlOption?.js && !isDataUrl) {
+  if (urlOption?.js && !isData) {
     const runtime = getJsRuntime()
     if (runtime) {
       try {

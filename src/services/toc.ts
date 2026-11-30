@@ -10,9 +10,9 @@ import { getString, getStringList, getElements } from '@engine/parser/index.js'
 import { getJsRuntime } from '@engine/parser/js-executor.js'
 import { cache as cacheService } from './cache.js'
 import { fetchWithWebviewFallback } from './fetch.js'
+import { engine } from './engine.js'
 import { logInfo, logError } from '@engine/log/index.js'
 import { handleError } from '@/utils/error-handler.js'
-import { engine } from './engine.js'
 import { shouldExecuteInDeno, evaluateRule } from './rule-evaluator.js'
 import type { Book, BookSource, Chapter } from '@/types'
 import type { EngineBookSource, EngineChapter } from '@engine/types.js'
@@ -20,6 +20,9 @@ import { NETWORK, READER } from '@/constants/index.js'
 
 const MAX_CONCURRENT_PAGES = 5
 const PAGE_RETRY_COUNT = 1
+const TOC_EMPTY_MESSAGE = '目录为空'
+const DIAG_HTML_PREVIEW_LEN = 200
+const DIAG_CODE_PREVIEW_LEN = 200
 
 function toEngineBookSource(source: BookSource): EngineBookSource {
   return source as unknown as EngineBookSource
@@ -40,9 +43,6 @@ function normalizeChapter(raw: unknown, idx: number, _redirectUrl: string): Chap
 
   const rawUrl = obj.url ?? obj.href ?? ''
   const urlStr = typeof rawUrl === 'string' ? rawUrl.trim() : String(rawUrl || '').trim()
-
-  const rawIndex = obj.index ?? obj.id ?? idx
-  void (typeof rawIndex === 'number' ? rawIndex : parseInt(String(rawIndex), 10))
 
   const isVip = !!(obj.isVip ?? obj.is_vip ?? false)
   const isPay = !!(obj.isPay ?? obj.is_pay ?? false)
@@ -96,6 +96,146 @@ function normalizeChapterList(response: unknown, redirectUrl: string): Chapter[]
   return result
 }
 
+async function analyzeJsChapterList(
+  response: unknown,
+  redirectUrl: string,
+  tocRule: Record<string, unknown>,
+  engineSource: EngineBookSource,
+  bookData: Record<string, unknown>,
+  isFromBookInfo: boolean,
+): Promise<Chapter[]> {
+  const arr = Array.isArray(response) ? response : []
+  logInfo('engine', 'frontend', `[目录] analyzeJsChapterList response.length=${arr.length}`)
+  if (arr.length === 0) return []
+
+  const nameRule = typeof tocRule.chapterName === 'string' ? tocRule.chapterName : ''
+  const urlRule = typeof tocRule.chapterUrl === 'string' ? tocRule.chapterUrl : ''
+  const vipRule = typeof tocRule.isVip === 'string' ? tocRule.isVip : ''
+  const payRule = typeof tocRule.isPay === 'string' ? tocRule.isPay : ''
+  const upTimeRule = typeof tocRule.updateTime === 'string' ? tocRule.updateTime : ''
+  const isVolumeRule = typeof tocRule.isVolume === 'string' ? tocRule.isVolume : ''
+
+  const out: Chapter[] = []
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i]
+    if (item === null || item === undefined) continue
+
+    const itemCtx: Record<string, unknown> = {
+      source: engineSource,
+      baseUrl: redirectUrl,
+      book: bookData,
+      redirectUrl,
+      result: item,
+      chapter: { url: '', title: '' },
+      fromBookInfo: isFromBookInfo,
+    }
+
+    let title = ''
+    if (nameRule) {
+      try {
+        const t = await evaluateRule(nameRule, item, itemCtx)
+        title = t == null ? '' : String(t).trim()
+      } catch {
+        title = ''
+      }
+    }
+    if (!title) {
+      logInfo('engine', 'frontend', `[目录] analyzeJsChapterList item[${i}] title 为空，item 类型=${typeof item}`)
+      continue
+    }
+
+    let url = ''
+    if (urlRule) {
+      try {
+        const u = await evaluateRule(urlRule, item, itemCtx)
+        url = u == null ? '' : String(u).trim()
+      } catch {
+        url = ''
+      }
+    }
+    if (!url) url = redirectUrl
+
+    let isVolume = false
+    let tag: string | undefined
+    let wordCount: string | undefined
+    if (isVolumeRule) {
+      try {
+        const v = await evaluateRule(isVolumeRule, item, itemCtx)
+        isVolume = v != null && String(v).trim() === 'true'
+      } catch {
+        isVolume = false
+      }
+    }
+    if (upTimeRule) {
+      try {
+        const t = await evaluateRule(upTimeRule, item, itemCtx)
+        const s = t == null ? '' : String(t).trim()
+        if (s) tag = s
+      } catch {
+        tag = undefined
+      }
+    }
+    if (isVolume) {
+      if (tag) url = title + out.length
+    } else {
+      const wcRule = typeof tocRule.wordCount === 'string' ? tocRule.wordCount : ''
+      if (wcRule) {
+        try {
+          const w = await evaluateRule(wcRule, item, itemCtx)
+          const s = w == null ? '' : String(w).trim()
+          if (s) wordCount = s
+        } catch {
+          wordCount = undefined
+        }
+      }
+    }
+
+    let isVip = false
+    if (vipRule) {
+      try {
+        const v = await evaluateRule(vipRule, item, itemCtx)
+        isVip = v != null && String(v).trim() === 'true'
+      } catch {
+        isVip = false
+      }
+    }
+    let isPay = false
+    if (payRule) {
+      try {
+        const p = await evaluateRule(payRule, item, itemCtx)
+        isPay = p != null && String(p).trim() === 'true'
+      } catch {
+        isPay = false
+      }
+    }
+    let updateTime: string | undefined
+    if (upTimeRule) {
+      try {
+        const u = await evaluateRule(upTimeRule, item, itemCtx)
+        const s = u == null ? '' : String(u).trim()
+        if (s) updateTime = s
+      } catch {
+        updateTime = undefined
+      }
+    }
+
+    out.push({
+      id: out.length,
+      title,
+      url,
+      index: out.length,
+      isVip,
+      isPay,
+      isVolume,
+      ...(tag !== undefined ? { tag } : {}),
+      ...(wordCount !== undefined ? { wordCount } : {}),
+      ...(updateTime !== undefined ? { updateTime } : {}),
+    })
+  }
+  logInfo('engine', 'frontend', `[目录] analyzeJsChapterList 完成，输出 ${out.length} 章（输入 ${arr.length} 个元素）`)
+  return out
+}
+
 function createRuleEvaluator(): RuleEvaluator {
   return {
     getString: (content, rule, ctx) => getString(content, rule, ctx),
@@ -128,7 +268,7 @@ export function getTocCacheKey(source: BookSource, book: Book): string {
   return 'toc__' + (source.bookSourceUrl || '') + '__' + (book.tocUrl || book.bookUrl || '')
 }
 
-async function runPreUpdateJs(source: BookSource, book: Book): Promise<void> {
+async function runPreUpdateJs(source: BookSource, book: Book, isFromBookInfo: boolean): Promise<void> {
   const preUpdateJs = source.ruleToc?.preUpdateJs
   if (!preUpdateJs || !preUpdateJs.trim()) return
 
@@ -136,9 +276,10 @@ async function runPreUpdateJs(source: BookSource, book: Book): Promise<void> {
     logInfo('engine', 'frontend', '[目录] 执行 preUpdateJs')
     await engine.executeJs(preUpdateJs, {
       source,
-      baseUrl: source.bookSourceUrl || '',
+      baseUrl: book.tocUrl || book.bookUrl || source.bookSourceUrl || '',
       book: book || {},
       result: '',
+      fromBookInfo: isFromBookInfo,
     })
     logInfo('engine', 'frontend', '[目录] preUpdateJs 执行完成')
   } catch (e: unknown) {
@@ -175,7 +316,7 @@ async function fetchPageOnce(
       const analysis = await analyzeUrl(url, {
         source: toEngineBookSource(source),
         book: (book || {}) as unknown as Record<string, unknown>,
-        baseUrl: source.bookSourceUrl || '',
+        baseUrl: book.tocUrl || url,
         headerMap: headers,
       })
       let bodyStr: string | null = null
@@ -249,30 +390,66 @@ async function concurrentMap<T, R>(
   return results
 }
 
-/**
- * 只走网络抓取目录，不查缓存。
- *
- * SWR 模式下的 revalidate 路径。
- * 拉取完成后会自动写缓存。
- */
+function applyFormatJs(
+  chapters: Chapter[],
+  tocRule: Record<string, unknown>,
+  engineSource: EngineBookSource,
+  isFromBookInfo: boolean,
+): void {
+  const formatJs = typeof tocRule.formatJs === 'string' ? tocRule.formatJs : ''
+  if (!formatJs.trim()) return
+  void chapters
+  void engineSource
+  void isFromBookInfo
+}
+
+async function applyFormatJsAsync(
+  chapters: Chapter[],
+  tocRule: Record<string, unknown>,
+  engineSource: EngineBookSource,
+  isFromBookInfo: boolean,
+): Promise<void> {
+  const formatJs = typeof tocRule.formatJs === 'string' ? tocRule.formatJs : ''
+  if (!formatJs.trim()) return
+  for (let i = 0; i < chapters.length; i++) {
+    const chapter = chapters[i]
+    if (!chapter) continue
+    try {
+      const result = await evaluateRule(formatJs, '', {
+        source: engineSource,
+        baseUrl: '',
+        book: {},
+        fromBookInfo: isFromBookInfo,
+        index: i + 1,
+        chapter,
+        title: chapter.title,
+      }, { forceDeno: true })
+      const str = result == null ? '' : String(result).trim()
+      if (str) chapter.title = str
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function fetchTocFromNetwork(
-  source: BookSource, tocUrl: string, book?: Book,
+  source: BookSource, tocUrl: string, book?: Book, cachedHtml?: string | null,
 ): Promise<Chapter[]> {
   if (!tocUrl) {
     logError('engine', 'frontend', '[目录] tocUrl 为空')
-    return []
+    throw new Error(TOC_EMPTY_MESSAGE)
   }
   const tocRule = source.ruleToc
   if (!tocRule || !tocRule.chapterList) {
     logError('engine', 'frontend', '[目录] 书源缺少目录规则')
-    return []
+    throw new Error(TOC_EMPTY_MESSAGE)
   }
+
+  const isFromBookInfo = !!cachedHtml
 
   if (book) {
-    await runPreUpdateJs(source, book)
+    await runPreUpdateJs(source, book, isFromBookInfo)
   }
-
-  logInfo('engine', 'frontend', `[目录] 网络拉取 url=${tocUrl.substring(0, 100)}`)
 
   const headers = await executeHeaderRule(source)
   const bookData = book || { name: '', author: '', bookUrl: tocUrl }
@@ -287,9 +464,19 @@ export async function fetchTocFromNetwork(
   const nextUrlList = new Set<string>()
 
   try {
-    const result = await fetchPage(tocUrl, headers, source, bookData)
-    if (!result) return []
-    const { html, redirectUrl } = result
+    let html: string
+    let redirectUrl: string
+    if (cachedHtml) {
+      logInfo('engine', 'frontend', `[目录] 复用详情页 HTML，跳过网络请求 url=${tocUrl.substring(0, 100)}`)
+      html = cachedHtml
+      redirectUrl = tocUrl
+    } else {
+      logInfo('engine', 'frontend', `[目录] 网络拉取 url=${tocUrl.substring(0, 100)}`)
+      const result = await fetchPage(tocUrl, headers, source, bookData)
+      if (!result) throw new Error(TOC_EMPTY_MESSAGE)
+      html = result.html
+      redirectUrl = result.redirectUrl
+    }
 
     let pageChapters: Chapter[] = []
     let nextUrls: string[] = []
@@ -297,14 +484,27 @@ export async function fetchTocFromNetwork(
     const engineSource = toEngineBookSource(source)
     const tocRuleObj = tocRule as unknown as Record<string, unknown>
 
+    logInfo('engine', 'frontend', `[目录] 开始解析 listRule 类型=${shouldExecuteInDeno(listRule) ? 'deno' : 'pure'} html长度=${html.length}`)
+    logInfo('engine', 'frontend', `[目录] listRule 前100=${listRule.substring(0, 100).replace(/\n/g, ' ')}`)
+
     if (shouldExecuteInDeno(listRule)) {
       const response = await evaluateRule(listRule, html, {
         source: engineSource,
-        baseUrl: source.bookSourceUrl,
+        baseUrl: redirectUrl || tocUrl,
         book: bookData,
         redirectUrl,
+        fromBookInfo: isFromBookInfo,
       }, { forceDeno: true })
-      pageChapters = normalizeChapterList(response, redirectUrl)
+      logInfo('engine', 'frontend', `[目录] listRule JS 返回类型=${typeof response} isArray=${Array.isArray(response)} length=${Array.isArray(response) ? response.length : 'n/a'}`)
+      if (Array.isArray(response) && response.length > 0) {
+        pageChapters = await analyzeJsChapterList(
+          response, redirectUrl, tocRuleObj, engineSource,
+          bookData as unknown as Record<string, unknown>,
+          isFromBookInfo,
+        )
+      } else {
+        pageChapters = normalizeChapterList(response, redirectUrl)
+      }
     } else {
       const parsed = await parseTocPage(
         bookData as unknown as Record<string, unknown>,
@@ -341,10 +541,18 @@ export async function fetchTocFromNetwork(
           if (shouldExecuteInDeno(listRule)) {
             const response = await evaluateRule(listRule, nextResult.html, {
               source: engineSource,
-              baseUrl: source.bookSourceUrl,
+              baseUrl: nextResult.redirectUrl || nextUrl,
               book: bookData,
               redirectUrl: nextResult.redirectUrl,
+              fromBookInfo: isFromBookInfo,
             }, { forceDeno: true })
+            if (Array.isArray(response) && response.length > 0) {
+              return await analyzeJsChapterList(
+                response, nextResult.redirectUrl, tocRuleObj, engineSource,
+                bookData as unknown as Record<string, unknown>,
+                isFromBookInfo,
+              )
+            }
             return normalizeChapterList(response, nextResult.redirectUrl)
           }
           const { chapters: np } = await parseTocPage(
@@ -364,38 +572,39 @@ export async function fetchTocFromNetwork(
       chapterList.push(...jsonChapters.map(toChapter))
     }
 
-    if (chapterList.length > 0) {
-      const deduped = dedupChapters(chapterList as unknown as EngineChapter[])
-      const finalChapters = deduped.map(toChapter)
-      finalChapters.forEach((ch, idx) => { ch.index = idx; ch.id = idx })
-
-      if (book) {
-        await saveTocToCache(source, book, finalChapters)
-      }
-
-      logInfo('engine', 'frontend', `[目录] 网络完成 ${finalChapters.length} 章`)
-      return finalChapters
+    if (chapterList.length === 0) {
+      logError('engine', 'frontend', `[目录] 解析结果为空 html前200=${html.substring(0, DIAG_HTML_PREVIEW_LEN).replace(/\n/g, ' ')}`)
+      throw new Error(TOC_EMPTY_MESSAGE)
     }
-    return []
+
+    const deduped = dedupChapters(chapterList as unknown as EngineChapter[])
+    const finalChapters = deduped.map(toChapter)
+    finalChapters.forEach((ch, idx) => { ch.index = idx; ch.id = idx })
+
+    await applyFormatJsAsync(finalChapters, tocRuleObj, engineSource, isFromBookInfo)
+
+    if (book) {
+      await saveTocToCache(source, book, finalChapters)
+    }
+
+    logInfo('engine', 'frontend', `[目录] 网络完成 ${finalChapters.length} 章`)
+    return finalChapters
   } catch (err) {
+    if (err instanceof Error && err.message === TOC_EMPTY_MESSAGE) {
+      throw err
+    }
     handleError(err, {
       module: 'engine',
       operation: 'fetchTocFromNetwork',
       sourceUrl: source.bookSourceUrl,
       userMessage: '获取目录失败，请检查书源或网络',
     })
-    return []
+    throw err
   }
 }
 
-/**
- * 兼容旧接口：先查缓存，缓存命中直接返回；未命中走网络。
- *
- * 这个语义是"cache-first"，调用方若需要 SWR 行为，
- * 用 loadTocFromCache + fetchTocFromNetwork 组合。
- */
 export async function fetchToc(
-  source: BookSource, tocUrl: string, book?: Book,
+  source: BookSource, tocUrl: string, book?: Book, cachedHtml?: string | null,
 ): Promise<Chapter[]> {
   if (book) {
     const cached = await loadTocFromCache(source, book)
@@ -404,5 +613,5 @@ export async function fetchToc(
       return cached
     }
   }
-  return fetchTocFromNetwork(source, tocUrl, book)
+  return fetchTocFromNetwork(source, tocUrl, book, cachedHtml)
 }

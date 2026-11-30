@@ -34,53 +34,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-/**
- * 判断字符串是否是 Legado 的 {{...}} JS 模板。
- */
 function isJsTemplate(str: string): boolean {
   const trimmed = str.trim()
   return trimmed.startsWith('{{') && trimmed.endsWith('}}')
 }
 
-/**
- * 剥离 {{...}} 外壳，返回内部 JS 代码。
- * 若不是 {{...}} 包裹，返回 null。
- */
 function stripJsTemplate(str: string): string | null {
   const trimmed = str.trim()
   if (!trimmed.startsWith('{{') || !trimmed.endsWith('}}')) return null
   return trimmed.substring(2, trimmed.length - 2)
 }
 
-/**
- * 对 URL 里的所有 {{...}} 做 JS 求值替换。
- *
- * 支持两种形态：
- * - 整个 URL 就是 {{...}}：求值后返回结果字符串
- * - URL 里嵌了 {{...}}：例如 "https://x.com/{{page == 1 ? '' : page + '.html'}}"
- *   把每个 {{...}} 求值后替换回原位置
- *
- * 求值失败时保留原文（避免破坏 URL 结构）。
- * runtime 为 null 时直接返回原 URL（由调用方决定后续行为）。
- */
 async function evaluateJsTemplates(
   url: string,
   runtime: JsRuntime | null,
   source: EngineBookSource,
   page: number,
   key: string,
+  baseUrl: string,
 ): Promise<string> {
   if (!url || !url.includes('{{') || !url.includes('}}')) return url
   if (!runtime) return url
 
-  // 整个字符串是 {{...}}
   if (isJsTemplate(url)) {
     const jsCode = stripJsTemplate(url)
     if (!jsCode || !jsCode.trim()) return url
     try {
       const result = await runtime.execute(jsCode.trim(), {
         source,
-        baseUrl: source.bookSourceUrl || '',
+        baseUrl,
         book: {},
         page,
         key,
@@ -98,7 +80,6 @@ async function evaluateJsTemplates(
     }
   }
 
-  // URL 里嵌 {{...}}：逐个替换
   let processed = url
   const templateRegex = /\{\{([\s\S]*?)\}\}/g
   let match: RegExpExecArray | null
@@ -110,7 +91,7 @@ async function evaluateJsTemplates(
     try {
       const result = await runtime.execute(jsCode.trim(), {
         source,
-        baseUrl: source.bookSourceUrl || '',
+        baseUrl,
         book: {},
         page,
         key,
@@ -129,7 +110,6 @@ async function evaluateJsTemplates(
         replacement = String(result)
       }
     } catch {
-      // 求值失败，保留原文（防止 URL 结构被破坏）
       replacement = match[0]
     }
 
@@ -140,11 +120,6 @@ async function evaluateJsTemplates(
   return processed
 }
 
-/**
- * 执行 exploreUrl 顶层 JS。
- * 对齐 Legado：整个 exploreUrl 是 @js: / <js> / {{...}} 时，
- * 执行 JS 并解析返回值为分类列表。
- */
 async function executeTopLevelExploreJs(
   source: EngineBookSource,
   jsCode: string,
@@ -152,6 +127,8 @@ async function executeTopLevelExploreJs(
 ): Promise<ExploreKind[]> {
   if (!runtime) return []
   try {
+    // 对齐 Legado：exploreUrl 顶层 JS 的 baseUrl 是书源 URL（这是少数例外，
+    // 因为分类列表还没发起请求，没有当前页 URL）。
     const ctx = {
       source,
       baseUrl: source.bookSourceUrl || '',
@@ -175,7 +152,6 @@ async function executeTopLevelExploreJs(
       parsed = result
     }
 
-    // 支持返回数组或 { categories: [...] } 对象
     let items: unknown[] | null = null
     if (Array.isArray(parsed)) {
       items = parsed
@@ -234,13 +210,6 @@ async function executeTopLevelExploreJs(
   }
 }
 
-/**
- * 解析发现页分类。
- * 完整对齐 Legado 的 4 种形态：
- * 1. @js: / <js> → 执行 JS
- * 2. {{...}} → 执行 JS（新）
- * 3. 同步解析 JSON / `::` 文本
- */
 export async function getExploreCategoriesAsync(
   source: EngineBookSource,
   runtime: JsRuntime | null,
@@ -249,25 +218,19 @@ export async function getExploreCategoriesAsync(
   if (!exploreUrl) return []
   const trimmed = exploreUrl.trim()
 
-  // 形态 1：@js: / <js>
   if (trimmed.startsWith('@js:') || trimmed.startsWith('<js>')) {
     const jsCode = trimmed.replace(/^@js:\s*/, '').replace(/^<js>/, '').replace(/<\/js>$/, '')
     return executeTopLevelExploreJs(source, jsCode, runtime)
   }
 
-  // 形态 2：{{...}}（新增）
   const innerJs = stripJsTemplate(trimmed)
   if (innerJs !== null) {
     return executeTopLevelExploreJs(source, innerJs, runtime)
   }
 
-  // 形态 3：同步解析
   return getExploreCategories(source)
 }
 
-/**
- * 兼容旧接口：仅同步解析分类。
- */
 export async function executeExploreJs(
   source: EngineBookSource,
   jsCode: string,
@@ -293,23 +256,19 @@ export async function getExploreBooks(
     html = categoryUrlOrHtml
     baseUrl = source.bookSourceUrl || ''
   } else {
-    // ─── URL 求值顺序 ───
-    // 1. 先处理 {{...}} JS 模板（例如 {{page == 1 ? "" : page + ".html"}}）
-    //    对齐 analyzeUrl（engine/url/index.ts）的行为。
-    //    分类 URL 来自 exploreUrl 或用户填写的分类，可能带 {{...}}。
-    //    Legado 语义：URL 里任何位置的 {{...}} 都是 JS 表达式，需先求值。
+    // URL 求值阶段还没有当前页 URL，baseUrl 用书源 URL（对齐 Legado：
+    // exploreUrl 的 {{...}} 在请求前求值，AnalyzeUrl 的 baseUrl = bookSourceUrl）。
     let url = await evaluateJsTemplates(
       categoryUrlOrHtml,
       runtime,
       source,
       page,
       '',
+      source.bookSourceUrl || '',
     )
 
-    // 2. 再处理 {{page}} 字面量（旧逻辑保留，兜底）
     url = url.replace(/\{\{page\}\}/g, String(page))
 
-    // 3. 最后 resolveUrl（相对路径补全）
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       url = resolveUrl(url, source.bookSourceUrl)
     }
@@ -319,6 +278,8 @@ export async function getExploreBooks(
       const response = await httpClient.request({ url, method: 'GET', headers, timeout: DEFAULT_TIMEOUT_MS })
       if (response.status < 200 || response.status >= 300) return []
       html = response.data as string
+      // 对齐 Legado：拿到响应后，baseUrl = response.url（最终重定向 URL），
+      // 后续规则解析的 @js: baseUrl 用这个，不是 bookSourceUrl。
       baseUrl = response.url || source.bookSourceUrl || ''
     } catch {
       return []
@@ -343,6 +304,8 @@ export async function getExploreBooks(
   if (listRule.startsWith('-')) { reverse = true; listRule = listRule.substring(1) }
   if (listRule.startsWith('+')) { listRule = listRule.substring(1) }
 
+  // 对齐 Legado：parseSearchItem 的 baseUrl = 当前页 URL（response.url），
+  // 不是 bookSourceUrl。
   const ctx: ParseContext = { source, baseUrl, page, book: {}, key: '' }
   const collections = await getElements(html, listRule, ctx)
   const evaluator = createRuleEvaluator()

@@ -25,6 +25,8 @@ export {
 
 export { analyzeUrl, resolveUrl, buildUrl } from './url/index.js'
 
+export { getAbsoluteURL, isAbsUrl, isDataUrl, stripUrlOptions, parseUrlOptions } from './utils/url.js'
+
 export { getGlobalHttpClient, resetGlobalHttpClient, setGlobalHttpClient, HttpClient } from './network/client.js'
 
 export {

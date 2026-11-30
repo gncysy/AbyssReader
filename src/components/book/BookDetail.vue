@@ -18,7 +18,7 @@
                   :title="book.name"
                   :author="displayAuthor"
                   :disable-change="false"
-                  :base-url="book.bookUrl"
+                  :origin="book.origin || null"
                   @change-cover="openCoverPicker"
                 />
                 <div v-if="book.originName" class="cover-source-badge">

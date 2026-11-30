@@ -22,21 +22,22 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { proxyCover } from '@/services/comic.js'
-import { store } from '@/services/store.js'
-import type { BookSource } from '@/types'
 
 const props = withDefaults(defineProps<{
+  /** 封面 URL，可含 Legado 的 ,{...} 尾缀 */
   src: string | null
   title: string
   author: string
   disableChange?: boolean
-  baseUrl?: string | null
+  /** 书源 URL（book.origin），用于代理时精确匹配书源 header */
+  origin?: string | null
+  /** 代理失败后的备选直连 URL（Legado 无此机制，保留兼容旧调用） */
   fallbackUrls?: string[]
 }>(), {
   disableChange: false,
-  baseUrl: null,
+  origin: null,
   fallbackUrls: () => [],
 })
 
@@ -46,160 +47,78 @@ const failed = ref(false)
 const loaded = ref(false)
 const hovered = ref(false)
 const proxiedSrc = ref<string | null>(null)
-const sourceCache = ref<BookSource | null>(null)
-const currentUrlIndex = ref(0)
-const triedUrls = ref<Set<string>>(new Set())
-// 修复：标记是否已尝试过代理，避免重复触发
 const proxyAttempted = ref(false)
-
-let sourcesCache: BookSource[] | null = null
-let sourcesLoadingPromise: Promise<BookSource[]> | null = null
-
-async function getSources(): Promise<BookSource[]> {
-  if (sourcesCache) return sourcesCache
-  if (sourcesLoadingPromise) return sourcesLoadingPromise
-  sourcesLoadingPromise = (async () => {
-    try {
-      const raw = await store.get('bookSource')
-      sourcesCache = Array.isArray(raw) ? (raw as BookSource[]) : []
-    } catch {
-      sourcesCache = []
-    } finally {
-      sourcesLoadingPromise = null
-    }
-    return sourcesCache || []
-  })()
-  return sourcesLoadingPromise
-}
+const fallbackIndex = ref(0)
 
 /**
- * 从原始 URL 中剥离 Legado 的 `,{...}` 尾缀。
- * 例如：https://img/1.jpg,{"headers":{"Referer":"..."}}
- * 返回干净 URL。让浏览器能直接请求（失败时再走代理）。
+ * 拆出纯 URL 部分（供 <img> 直连）和 options（供代理）。
+ * 对齐 Legado：,{...} 尾缀由请求层解析为 headers，不在显示层剥离。
  */
-function stripUrlOptions(url: string): string {
-  const commaIdx = url.indexOf(',{')
-  if (commaIdx === -1) return url
-  return url.substring(0, commaIdx)
+function parseUrl(raw: string): { cleanUrl: string; raw: string } {
+  if (!raw) return { cleanUrl: '', raw: '' }
+  const idx = raw.indexOf(',{')
+  if (idx === -1) return { cleanUrl: raw, raw }
+  return { cleanUrl: raw.substring(0, idx), raw }
 }
 
-const allUrls = computed(() => {
-  const urls: string[] = []
-  if (props.src) urls.push(stripUrlOptions(props.src))
-  if (props.fallbackUrls && props.fallbackUrls.length > 0) {
-    const seen = new Set(urls)
-    for (const url of props.fallbackUrls) {
-      const clean = stripUrlOptions(url)
-      if (clean && !seen.has(clean)) {
-        urls.push(clean)
-        seen.add(clean)
-      }
-    }
-  }
-  return urls
-})
+const primary = computed(() => parseUrl(props.src || ''))
 
 const displaySrc = computed(() => {
-  // 优先显示代理结果
   if (proxiedSrc.value) return proxiedSrc.value
-  // 其次显示原始 URL（已剥离尾缀）
-  if (allUrls.value.length > 0 && currentUrlIndex.value < allUrls.value.length) {
-    return allUrls.value[currentUrlIndex.value]
+  if (fallbackIndex.value > 0) {
+    const fb = props.fallbackUrls[fallbackIndex.value - 1]
+    return fb ? parseUrl(fb).cleanUrl : null
   }
-  return null
+  return primary.value.cleanUrl || null
 })
 
 function resetState(): void {
   failed.value = false
   loaded.value = false
   proxiedSrc.value = null
-  currentUrlIndex.value = 0
-  triedUrls.value = new Set()
   proxyAttempted.value = false
+  fallbackIndex.value = 0
 }
 
-watch(() => [props.src, props.fallbackUrls], () => {
-  resetState()
-})
-
-async function loadSourceInfo(): Promise<void> {
-  if (sourceCache.value) return
-  try {
-    const sources = await getSources()
-    if (sources.length === 0) return
-    // 优先按 bookUrlPattern 匹配
-    const matched = sources.find((s) => {
-      const pattern = s.bookUrlPattern
-      if (!pattern || !props.baseUrl) return false
-      try {
-        return new RegExp(pattern).test(props.baseUrl)
-      } catch { return false }
-    })
-    if (matched) {
-      sourceCache.value = matched
-      return
-    }
-    // 按 bookSourceUrl 域名匹配
-    const domainMatched = sources.find((s) => {
-      if (!s.bookSourceUrl || !props.baseUrl) return false
-      try {
-        const sourceHost = new URL(s.bookSourceUrl).hostname
-        const baseHost = new URL(props.baseUrl).hostname
-        return sourceHost === baseHost
-      } catch { return false }
-    })
-    if (domainMatched) {
-      sourceCache.value = domainMatched
-    }
-  } catch {
-    // ignore
-  }
-}
+watch(() => [props.src, props.origin, props.fallbackUrls], resetState)
 
 function onLoadSuccess(): void {
   failed.value = false
   loaded.value = true
-  // 修复：不清空 proxiedSrc！
-  // 如果当前显示的是代理结果，继续用它，不要切回原始 URL（会再次失败）
 }
 
 async function onLoadError(): Promise<void> {
-  // 修复：如果当前显示的就是代理结果，且代理结果加载失败，才进入彻底失败状态
+  // 当前显示代理结果 → 代理也失败，彻底失败（不再切 fallback，避免无限循环）
   if (proxiedSrc.value) {
-    // 代理结果也失败了，尝试下一个原始 URL（如果有）
-    if (currentUrlIndex.value + 1 < allUrls.value.length) {
-      loaded.value = false
-      proxiedSrc.value = null
-      currentUrlIndex.value++
-      return
-    }
-    // 没有更多备选，彻底失败
     loaded.value = false
     failed.value = true
     emit('load-error')
     return
   }
 
-  // 当前是原始 URL
-  const currentUrl = allUrls.value[currentUrlIndex.value]
-  if (currentUrl) triedUrls.value.add(currentUrl)
-
-  // 还有备选 URL，切下一个
-  if (currentUrlIndex.value + 1 < allUrls.value.length) {
+  // 当前是 fallback URL 且还有下一个 → 切下一个
+  if (fallbackIndex.value > 0) {
+    if (fallbackIndex.value < props.fallbackUrls.length) {
+      loaded.value = false
+      fallbackIndex.value++
+      return
+    }
+    // fallback 用完，彻底失败
     loaded.value = false
-    currentUrlIndex.value++
+    failed.value = true
+    emit('load-error')
     return
   }
 
-  // 所有原始 URL 都失败，尝试代理（只试一次）
-  if (props.src && !proxyAttempted.value) {
+  // 主 URL 直连失败 → 走代理一次（对齐 Legado 带书源 header 请求）
+  if (primary.value.raw && !proxyAttempted.value) {
     proxyAttempted.value = true
     try {
-      if (!sourceCache.value) {
-        await loadSourceInfo()
+      const source = {
+        bookSourceUrl: props.origin || '',
+        bookSourceName: '',
       }
-      const source = sourceCache.value || { bookSourceUrl: props.baseUrl || '' }
-      const dataUrl = await proxyCover(props.src, JSON.stringify(source))
+      const dataUrl = await proxyCover(primary.value.raw, JSON.stringify(source))
       if (dataUrl && dataUrl.startsWith('data:')) {
         proxiedSrc.value = dataUrl
         loaded.value = false
@@ -211,15 +130,18 @@ async function onLoadError(): Promise<void> {
     }
   }
 
-  // 彻底失败
+  // 代理失败 → 切 fallback（如果有）
+  if (props.fallbackUrls.length > 0) {
+    loaded.value = false
+    fallbackIndex.value = 1
+    return
+  }
+
+  // 无 fallback → 彻底失败
   loaded.value = false
   failed.value = true
   emit('load-error')
 }
-
-onMounted(() => {
-  if (props.baseUrl) loadSourceInfo()
-})
 </script>
 
 <style scoped>

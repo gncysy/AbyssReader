@@ -42,8 +42,13 @@ function toEngineBookSource(source: BookSource): EngineBookSource {
   }
 }
 
-function toBook(engineBook: EngineBook): Book {
-  return engineBook as unknown as Book
+function toBook(engineBook: EngineBook, source: BookSource): Book {
+  // 修复：搜索结果补 origin / originName，
+  // 供 BookCover 代理封面时精确匹配书源 header（对齐 Legado book.origin）。
+  const book = engineBook as unknown as Book
+  book.origin = source.bookSourceUrl || ''
+  book.originName = source.bookSourceName || ''
+  return book
 }
 
 function createRuleEvaluator(): RuleEvaluator {
@@ -114,7 +119,7 @@ export async function search(
 
     if (source.bookUrlPattern && matchesBookUrlPattern(urlAnalysis.url, source.bookUrlPattern)) {
       const book = await parseInfoItem(engineSource, baseUrl, html, keyword, page, evaluator)
-      return book ? [toBook(book)] : []
+      return book ? [toBook(book, source)] : []
     }
 
     let listRule = bookListRule
@@ -136,7 +141,7 @@ export async function search(
       if (!source.bookUrlPattern) {
         console.warn('[search] bookList 空，尝试 parseInfoItem 降级')
         const book = await parseInfoItem(engineSource, baseUrl, html, keyword, page, evaluator)
-        return book ? [toBook(book)] : []
+        return book ? [toBook(book, source)] : []
       }
       return []
     }
@@ -162,7 +167,7 @@ export async function search(
       )
 
       if (engineBook) {
-        books.push(toBook(engineBook))
+        books.push(toBook(engineBook, source))
       }
     }
 

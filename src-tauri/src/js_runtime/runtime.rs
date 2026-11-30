@@ -16,6 +16,7 @@ const POLYFILL_SM3: &str = include_str!("polyfills/sm3.js");
 const POLYFILL_PACKAGES: &str = include_str!("polyfills/packages.js");
 
 const MAX_JS_LIBS: usize = 50;
+const DIAG_CODE_PREVIEW_LEN: usize = 200;
 
 static LEAKED_SCRIPT_NAMES: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
 
@@ -238,10 +239,6 @@ pub fn extract_js_error(result: &str) -> Option<String> {
     }
 }
 
-/// 将用户代码包装在 IIFE 中。
-///
-/// DOM 对象（Element / Elements）通过 __abyss_is_dom_object 检测，
-/// 走 toString() 路径返回 outerHtml 字符串，而不是 JSON.stringify。
 fn wrap_user_code(code: &str) -> String {
     let code_json = serde_json::to_string(code).unwrap_or_else(|_| "\"\"".into());
     format!(
@@ -275,7 +272,6 @@ fn wrap_user_code(code: &str) -> String {
         }}
     }}
     if (typeof __execResult === 'object') {{
-        // DOM 对象优先：走 toString() 得到 outerHtml
         if (typeof globalThis.__abyss_is_dom_object === 'function'
             && globalThis.__abyss_is_dom_object(__execResult)) {{
             try {{
@@ -302,7 +298,6 @@ fn safe_truncate(s: &str, max_chars: usize) -> String {
 }
 
 fn execute_impl(rt: &mut JsRuntime, code: &str, context_json: &str) -> Result<String, String> {
-    // RAII guard：进入作用域设置 CURRENT_EXEC_ID，退出时释放该 execution 的所有 DOM 句柄。
     let _exec_guard = ExecutionGuard::new(next_exec_id());
 
     let sanitized_context = context_json
@@ -346,67 +341,66 @@ fn execute_impl(rt: &mut JsRuntime, code: &str, context_json: &str) -> Result<St
         source.getSource = function() { return source; };
     }
     if (typeof source.put !== 'function') {
-        source.put = function(k, v) { return java.put('source_' + _sourceUrl + '_' + String(k), String(v)); };
+        source.put = function(k, v) { return java.put(String(k), String(v)); };
     }
     if (typeof source.get !== 'function') {
-        source.get = function(k) { return java.get('source_' + _sourceUrl + '_' + String(k)); };
+        source.get = function(k) { return java.get(String(k)); };
     }
     if (typeof source.setVariable !== 'function') {
-        source.setVariable = function(v) { return java.put('source_' + _sourceUrl + '__variable', String(v)); };
+        source.setVariable = function(v) { return java.put('__variable', String(v)); };
     }
     if (typeof source.getVariable !== 'function') {
         source.getVariable = function(k) {
             if (k === undefined) {
-                return java.get('source_' + _sourceUrl + '__variable');
+                return java.get('__variable');
             }
-            return java.get('source_' + _sourceUrl + '_' + String(k));
+            return java.get(String(k));
         };
     }
     if (typeof source.putVariable !== 'function') {
-        source.putVariable = function(k, v) { return java.put('source_' + _sourceUrl + '_' + String(k), String(v)); };
+        source.putVariable = function(k, v) { return java.put(String(k), String(v)); };
     }
     if (typeof source.removeVariable !== 'function') {
-        source.removeVariable = function(k) { return java.remove('source_' + _sourceUrl + '_' + String(k)); };
+        source.removeVariable = function(k) { return java.remove(String(k)); };
     }
     if (typeof source.getLoginHeader !== 'function') {
-        source.getLoginHeader = function() { return java.get('loginHeader_' + _sourceUrl); };
+        source.getLoginHeader = function() { return java.get('loginHeader'); };
     }
     if (typeof source.putLoginHeader !== 'function') {
-        source.putLoginHeader = function(h) { return java.put('loginHeader_' + _sourceUrl, String(h)); };
+        source.putLoginHeader = function(h) { return java.put('loginHeader', String(h)); };
     }
     if (typeof source.removeLoginHeader !== 'function') {
-        source.removeLoginHeader = function() { return java.remove('loginHeader_' + _sourceUrl); };
+        source.removeLoginHeader = function() { return java.remove('loginHeader'); };
     }
     if (typeof source.getLoginInfo !== 'function') {
-        source.getLoginInfo = function() { return java.get('userInfo_' + _sourceUrl); };
+        source.getLoginInfo = function() { return java.get('userInfo'); };
     }
     if (typeof source.putLoginInfo !== 'function') {
-        source.putLoginInfo = function(i) { return java.put('userInfo_' + _sourceUrl, String(i)); };
+        source.putLoginInfo = function(i) { return java.put('userInfo', String(i)); };
     }
     if (typeof source.removeLoginInfo !== 'function') {
-        source.removeLoginInfo = function() { return java.remove('userInfo_' + _sourceUrl); };
+        source.removeLoginInfo = function() { return java.remove('userInfo'); };
     }
     if (typeof source.getLoginInfoMap !== 'function') {
         source.getLoginInfoMap = function() {
-            var v = java.get('userInfo_' + _sourceUrl);
+            var v = java.get('userInfo');
             if (!v) return {};
             try { return JSON.parse(v.replace(/^#/, '')); } catch(e) { return {}; }
         };
     }
     if (typeof source.putConcurrent !== 'function') {
-        source.putConcurrent = function(v) { return java.put('concurrent_' + _sourceUrl, String(v)); };
+        source.putConcurrent = function(v) { return java.put('concurrent', String(v)); };
     }
 
     var book = globalThis.book;
-    var _bookUrl = book.bookUrl || '';
     if (typeof book.setReverseToc !== 'function') {
-        book.setReverseToc = function(v) { java.put('book_' + _bookUrl + '__reverseToc', v ? '1' : '0'); };
+        book.setReverseToc = function(v) { java.put('__reverseToc', v ? '1' : '0'); };
     }
     if (typeof book.putVariable !== 'function') {
-        book.putVariable = function(k, v) { java.put('book_' + _bookUrl + '__' + k, String(v)); };
+        book.putVariable = function(k, v) { java.put(String(k), String(v)); };
     }
     if (typeof book.getVariable !== 'function') {
-        book.getVariable = function(k) { return java.get('book_' + _bookUrl + '__' + k); };
+        book.getVariable = function(k) { return java.get(String(k)); };
     }
 
     try {
@@ -415,9 +409,17 @@ fn execute_impl(rt: &mut JsRuntime, code: &str, context_json: &str) -> Result<St
         }
     } catch (e) {}
 
-    if (typeof D.ruleName === 'string' && D.ruleName.length > 0
-        && typeof globalThis.__createRegexJsExtensions === 'function') {
+    var _hasRuleName = (typeof D.ruleName === 'string' && D.ruleName.length > 0);
+    if (typeof Deno !== 'undefined' && Deno.core && Deno.core.ops && Deno.core.ops.op_java_emit_log) {
+        var _getSrc = globalThis.java && globalThis.java.get ? String(globalThis.java.get).substring(0, 80) : 'no-get';
+        Deno.core.ops.op_java_emit_log('info', '[setup] ruleName=' + (_hasRuleName ? D.ruleName : 'undefined') + ' java.get.name=' + (globalThis.java && globalThis.java.get ? (globalThis.java.get.name || 'anon') : 'undefined') + ' java.get.src=' + _getSrc.replace(/\n/g, ' '));
+    }
+    if (_hasRuleName && typeof globalThis.__createRegexJsExtensions === 'function') {
         globalThis.java = globalThis.__createRegexJsExtensions(D.ruleName);
+        if (typeof Deno !== 'undefined' && Deno.core && Deno.core.ops && Deno.core.ops.op_java_emit_log) {
+            var _getSrc2 = globalThis.java && globalThis.java.get ? String(globalThis.java.get).substring(0, 80) : 'no-get';
+            Deno.core.ops.op_java_emit_log('info', '[setup] java 已替换，java.get.src=' + _getSrc2.replace(/\n/g, ' '));
+        }
     }
 })();
 "#;
@@ -446,7 +448,15 @@ fn execute_impl(rt: &mut JsRuntime, code: &str, context_json: &str) -> Result<St
                 }
 
                 if result_str.starts_with("{\"__error\":true") {
-                    let diag_msg = format!("DIAG|error|{}", result_str);
+                    let diag_msg = format!(
+                        "DIAG|error|{}",
+                        serde_json::json!({
+                            "__error": true,
+                            "__message": extract_js_error(&result_str).unwrap_or_default(),
+                            "__stack": safe_truncate(&result_str, 2000),
+                            "__code": safe_truncate(code, DIAG_CODE_PREVIEW_LEN)
+                        })
+                    );
                     crate::js_runtime::ops::emit_log("error", &diag_msg);
                 }
 
@@ -458,7 +468,8 @@ fn execute_impl(rt: &mut JsRuntime, code: &str, context_json: &str) -> Result<St
                         "r": 0,
                         "o": result_str.len(),
                         "p": safe_truncate(&result_str, 200),
-                        "a": -1
+                        "a": -1,
+                        "code": safe_truncate(code, DIAG_CODE_PREVIEW_LEN)
                     })
                 );
                 crate::js_runtime::ops::emit_log("info", &diag_msg);

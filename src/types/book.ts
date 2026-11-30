@@ -32,6 +32,11 @@ export interface Book {
   name: string
   author: string
   bookUrl: string
+  /**
+   * 封面 URL。
+   * 对齐 Legado：可能含 `,{...}` 尾缀（图片请求头，如 Referer）。
+   * 显示时由请求层解析尾缀；engine 层保证已是绝对 URL。
+   */
   coverUrl?: string | null
   customCoverUrl?: string | null
   intro?: string | null

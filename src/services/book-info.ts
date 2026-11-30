@@ -20,7 +20,6 @@ interface CachedInfo {
   timestamp: number
 }
 
-// 修复：新增内存缓存，同一本书反复打开不重复请求
 const infoCache = new Map<string, CachedInfo>()
 
 function toEngineBookSource(source: BookSource): EngineBookSource {
@@ -42,11 +41,9 @@ function cacheKey(url: string, sourceUrl: string): string {
 function pruneCache(): void {
   if (infoCache.size <= INFO_CACHE_MAX) return
   const now = Date.now()
-  // 先删过期
   for (const [k, v] of infoCache) {
     if (now - v.timestamp > INFO_CACHE_TTL) infoCache.delete(k)
   }
-  // 若仍超量，删最早的
   if (infoCache.size > INFO_CACHE_MAX) {
     const entries = [...infoCache.entries()].sort((a, b) => a[1].timestamp - b[1].timestamp)
     const excess = infoCache.size - INFO_CACHE_MAX
@@ -84,10 +81,15 @@ export async function fetchBookInfoForAdd(
     return null
   }
 
+  // 对齐 Legado：parseBookInfo 的 finalRedirectUrl 是详情页 URL（请求后的最终 URL）。
+  // 当前 fetchWithWebviewFallback 只返回 body，不返回 finalUrl，
+  // 这里用入参 url 作为 finalRedirectUrl。若后续 fetch 层返回 finalUrl，应替换。
+  const finalRedirectUrl = url
+
   const info = await parseBookInfo(
     toEngineBookSource(source),
     html,
-    url,
+    finalRedirectUrl,
     createRuleEvaluator(),
   )
   if (!info || !info.name) {
@@ -108,9 +110,6 @@ export async function fetchBookInfoForAdd(
   return book
 }
 
-/**
- * 清理缓存（供测试或数据刷新时使用）。
- */
 export function clearBookInfoCache(): void {
   infoCache.clear()
 }

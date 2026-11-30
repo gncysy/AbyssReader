@@ -1,9 +1,6 @@
 // ============================================
 // polyfill_core — java 骨架（对齐 Legado JsExtensions）
 // ============================================
-//
-// 沙箱上下文（HTML 内容 + baseUrl）通过懒解析缓存为 (handle, rootNodeId)，
-// java.getElement/getString 等复用该句柄，避免重复解析。
 
 globalThis.java = globalThis.java || {};
 globalThis.__dictMemoryCache = globalThis.__dictMemoryCache || {};
@@ -114,10 +111,6 @@ function toUint8Array(data) {
     return new Uint8Array(0);
 }
 
-/**
- * 沙箱上下文缓存：把 __sandbox_data.result 解析成句柄，复用。
- * 内容变化时重新解析。
- */
 var __sandboxCtx = null;
 var __sandboxHtmlSnapshot = null;
 
@@ -131,9 +124,6 @@ function getSandboxContext() {
     return __sandboxCtx;
 }
 
-/**
- * 取当前沙箱的 baseUrl。
- */
 function getSandboxBaseUrl() {
     if (globalThis.__sandbox_data) {
         if (globalThis.__sandbox_data.baseUrl) {
@@ -147,9 +137,6 @@ function getSandboxBaseUrl() {
     return '';
 }
 
-/**
- * 把 str 解析为绝对路径。
- */
 function resolveAbsoluteUrl(str, baseUrl) {
     if (!str) return str;
     if (/^https?:\/\//i.test(str)) return str;
@@ -163,21 +150,79 @@ function resolveAbsoluteUrl(str, baseUrl) {
     }
 }
 
-Object.assign(globalThis.java, {
-    put: function(key, value) { return Deno.core.ops.op_java_put("default", String(key), String(value)); },
-    get: function(key) { return Deno.core.ops.op_java_get("default", String(key)); },
+function emitDiag(tag, msg) {
+    try {
+        Deno.core.ops.op_java_emit_log('info', '[' + tag + '] ' + msg);
+    } catch (e) {}
+}
 
-    getString: function(key) {
-        const srcKey = (globalThis.__sandbox_data && globalThis.__sandbox_data.source && globalThis.__sandbox_data.source.bookSourceUrl) || "default";
-        return Deno.core.ops.op_java_get(srcKey, String(key));
-    },
+function javaPut(key, value) {
+    var k = String(key);
+    var v = String(value);
+    var chapter = globalThis.chapter || {};
+    var book = globalThis.book || {};
+    var chapterKey = chapter.chapterUrl || chapter.url || '';
+    var bookKey = book.bookUrl || '';
+    if (chapterKey) {
+        Deno.core.ops.op_java_put('chapter_' + chapterKey, k, v);
+        if (k === 'ba') emitDiag('javaPut', 'ba="' + v + '" bucket=chapter_' + chapterKey);
+        return v;
+    }
+    if (bookKey) {
+        Deno.core.ops.op_java_put('book_' + bookKey, k, v);
+        if (k === 'ba') emitDiag('javaPut', 'ba="' + v + '" bucket=book_' + bookKey);
+        return v;
+    }
+    Deno.core.ops.op_java_put('source', k, v);
+    if (k === 'ba') emitDiag('javaPut', 'ba="' + v + '" bucket=source');
+    return v;
+}
+
+function javaGet(key) {
+    var k = String(key);
+    var chapter = globalThis.chapter || {};
+    var book = globalThis.book || {};
+    var chapterKey = chapter.chapterUrl || chapter.url || '';
+    var bookKey = book.bookUrl || '';
+    emitDiag('javaGet', 'key="' + k + '" chapterKey="' + chapterKey + '" bookKey="' + bookKey + '"');
+    var trail = [];
+    if (chapterKey) {
+        var vChapter = Deno.core.ops.op_java_get('chapter_' + chapterKey, k);
+        trail.push('chapter_' + chapterKey + '=' + JSON.stringify(vChapter));
+        if (vChapter) {
+            if (k === 'ba') emitDiag('javaGet', 'ba="' + vChapter + '" from chapter_' + chapterKey + ' trail=' + trail.join(','));
+            return vChapter;
+        }
+    }
+    if (bookKey) {
+        var vBook = Deno.core.ops.op_java_get('book_' + bookKey, k);
+        trail.push('book_' + bookKey + '=' + JSON.stringify(vBook));
+        if (vBook) {
+            if (k === 'ba') emitDiag('javaGet', 'ba="' + vBook + '" from book_' + bookKey + ' trail=' + trail.join(','));
+            return vBook;
+        }
+    }
+    var vSource = Deno.core.ops.op_java_get('source', k) || '';
+    trail.push('source=' + JSON.stringify(vSource));
+    if (k === 'ba') emitDiag('javaGet', 'ba="' + vSource + '" from source trail=' + trail.join(','));
+    return vSource;
+}
+
+Object.assign(globalThis.java, {
+    put: javaPut,
+    get: javaGet,
+
     setString: function(key, value) {
-        const srcKey = (globalThis.__sandbox_data && globalThis.__sandbox_data.source && globalThis.__sandbox_data.source.bookSourceUrl) || "default";
-        return Deno.core.ops.op_java_put(srcKey, String(key), String(value));
+        return javaPut(key, value);
     },
     removeString: function(key) {
-        const srcKey = (globalThis.__sandbox_data && globalThis.__sandbox_data.source && globalThis.__sandbox_data.source.bookSourceUrl) || "default";
-        Deno.core.ops.op_java_remove(srcKey, String(key));
+        var chapter = globalThis.chapter || {};
+        var book = globalThis.book || {};
+        var chapterKey = chapter.chapterUrl || chapter.url || '';
+        var bookKey = book.bookUrl || '';
+        if (chapterKey) Deno.core.ops.op_java_remove('chapter_' + chapterKey, String(key));
+        if (bookKey) Deno.core.ops.op_java_remove('book_' + bookKey, String(key));
+        Deno.core.ops.op_java_remove('source', String(key));
     },
 
     encodeURI: function(str, enc) {
@@ -386,23 +431,27 @@ Object.assign(globalThis.java, {
 
     source: {
         setVariable: function(k, v) {
-            const srcKey = (globalThis.__sandbox_data && globalThis.__sandbox_data.source && globalThis.__sandbox_data.source.bookSourceUrl) || "default";
-            return Deno.core.ops.op_java_put(srcKey, "source_" + String(k), String(v));
+            return Deno.core.ops.op_java_put('source', "source_" + String(k), String(v));
         },
         getVariable: function(k) {
-            const srcKey = (globalThis.__sandbox_data && globalThis.__sandbox_data.source && globalThis.__sandbox_data.source.bookSourceUrl) || "default";
-            return Deno.core.ops.op_java_get(srcKey, "source_" + String(k));
+            return Deno.core.ops.op_java_get('source', "source_" + String(k));
         },
-        getKey: function() { return Deno.core.ops.op_java_get("default", "bookSourceUrl"); },
-        getTag: function() { return Deno.core.ops.op_java_get("default", "bookSourceName"); },
-        putLoginHeader: function(h) { Deno.core.ops.op_java_put("default", "loginHeader", String(h)); },
-        getLoginHeader: function() { return Deno.core.ops.op_java_get("default", "loginHeader"); },
+        getKey: function() {
+            var src = globalThis.__sandbox_data && globalThis.__sandbox_data.source;
+            return src ? String(src.bookSourceUrl || '') : '';
+        },
+        getTag: function() {
+            var src = globalThis.__sandbox_data && globalThis.__sandbox_data.source;
+            return src ? String(src.bookSourceName || '') : '';
+        },
+        putLoginHeader: function(h) { Deno.core.ops.op_java_put('source', 'loginHeader', String(h)); },
+        getLoginHeader: function() { return Deno.core.ops.op_java_get('source', 'loginHeader'); },
         getLoginInfoMap: function() {
-            const v = Deno.core.ops.op_java_get("default", "loginHeader");
+            const v = Deno.core.ops.op_java_get('source', 'loginHeader');
             if (!v) return {};
             try { return JSON.parse(v.replace(/^#/, "")); } catch(e) { return {}; }
         },
-        putLoginInfo: function(i) { Deno.core.ops.op_java_put("default", "loginHeader", "#" + i); }
+        putLoginInfo: function(i) { Deno.core.ops.op_java_put('source', 'loginHeader', "#" + i); }
     },
 
     cache: {
@@ -581,10 +630,6 @@ Object.assign(globalThis.java, {
         };
     },
 
-    /**
-     * 对齐 Legado java.getElements(rule, isUrl?)。
-     * 返回真正的 Elements（句柄式），而不是字符串数组。
-     */
     getElements: function(rule, isUrl) {
         try {
             var ctx = getSandboxContext();
@@ -595,10 +640,6 @@ Object.assign(globalThis.java, {
         }
     },
 
-    /**
-     * 对齐 Legado java.getElement(rule, isUrl?)。
-     * 无匹配返回 null（支持 || 链式回退）。
-     */
     getElement: function(rule, isUrl) {
         try {
             var ctx = getSandboxContext();
@@ -610,10 +651,6 @@ Object.assign(globalThis.java, {
         }
     },
 
-    /**
-     * 对齐 Legado java.getString(rule, isUrl?)。
-     * 返回首个匹配元素的文本；isUrl 时解析为绝对路径。
-     */
     getString: function(rule, isUrl) {
         try {
             var ctx = getSandboxContext();
@@ -647,7 +684,8 @@ Object.assign(globalThis.java, {
         globalThis.__sandbox_data = globalThis.__sandbox_data || {};
         globalThis.__sandbox_data.result = html;
         globalThis.__sandbox_data.baseUrl = baseUrl || "";
-        // 内容变化，下一轮 getSandboxContext 会重新 parse
+        __sandboxCtx = null;
+        __sandboxHtmlSnapshot = null;
     },
 
     eventListener: false,

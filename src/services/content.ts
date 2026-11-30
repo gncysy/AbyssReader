@@ -17,9 +17,6 @@ import type { EngineBookSource, EngineBook, EngineChapter } from '@engine/types.
 import { NETWORK } from '@/constants/index.js'
 
 const MAX_CONTENT_PAGES = 20
-// 降低 BFS 每轮并发，避免瞬间发太多请求。
-// 原 5：一章 10 页会 2 轮并发发 10 个请求，峰值高。
-// 现在 2：一章 10 页分 5 轮，峰值低，总耗时略增但不抢网络。
 const MAX_CONCURRENT_PAGES = 2
 const BASE64_LENGTH_THRESHOLD = 2000
 const AES_MIN_LENGTH_RATIO = 0.3
@@ -59,10 +56,11 @@ async function resolveChapterUrl(
     jsCode = jsCode.replace(/\uFEFF/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
     if (!jsCode) return url
     jsCode = jsCode.replace(/\blet\b/g, 'var').replace(/\bconst\b/g, 'var')
+    // 对齐 Legado：chapterUrl 的 @js: baseUrl = 当前章节 URL（不是 bookSourceUrl）
     const result = await engine.executeJs(jsCode, {
       result: deferredResult ?? url,
       src: url,
-      baseUrl: source.bookSourceUrl || '',
+      baseUrl: url || source.bookSourceUrl || '',
       book: book || {},
       chapter: { url },
     })
@@ -171,10 +169,12 @@ async function executeBodyJs(
       .replace(/<\/js>$/, '')
       .trim()
 
+    // 对齐 Legado：bodyJs 的 baseUrl = 当前正文页 URL（从 chapter.url 取）
+    const chapterUrl = typeof chapter.url === 'string' ? chapter.url : ''
     const result = await runtime.execute(jsCode, {
       result: responseBody,
       src: responseBody,
-      baseUrl: source.bookSourceUrl || '',
+      baseUrl: chapterUrl || source.bookSourceUrl || '',
       book: book || {},
       chapter: chapter || {},
       nextChapterUrl: nextChapterUrl || '',
@@ -200,6 +200,8 @@ async function executeHeaderRule(source: BookSource): Promise<Record<string, str
     if (headerStr.startsWith('@js:') || headerStr.startsWith('<js>')) {
       const runtime = getJsRuntime()
       if (runtime) {
+        // 对齐 Legado BookSource.getHeaderMap()：header 规则的 baseUrl 是 bookSourceUrl
+        // （header 是书源级配置，不是页级配置，这一处保持 bookSourceUrl）
         const result = await runtime.execute(headerStr, {
           source: toEngineBookSource(source),
           baseUrl: source.bookSourceUrl || '',
@@ -266,10 +268,11 @@ async function fetchAndDecryptPage(
     let bodyJs: string | null = null
 
     if (needsAnalyze) {
+      // 对齐 Legado AnalyzeUrl：baseUrl = 当前正文页 URL（url），不是 bookSourceUrl
       const analysis = await analyzeUrl(url, {
         source: toEngineBookSource(source),
         book: book as Partial<EngineBook>,
-        baseUrl: source.bookSourceUrl || '',
+        baseUrl: url || source.bookSourceUrl || '',
         headerMap: headers,
         chapter: chapter as Partial<EngineChapter>,
       })
@@ -304,10 +307,11 @@ async function fetchAndDecryptPage(
     const contentRuleStr = typeof contentRule.content === 'string' ? contentRule.content : ''
     if (shouldExecuteInDeno(contentRuleStr)) {
       try {
+        // 对齐 Legado：content @js: 的 baseUrl = 当前正文页 URL（redirectUrl）
         const result = await evaluateRule(
           contentRuleStr,
           processedHtml,
-          { ...ctx, baseUrl: source.bookSourceUrl || '', book, result: processedHtml },
+          { ...ctx, baseUrl: redirectUrl || source.bookSourceUrl || '', book, result: processedHtml },
           { forceDeno: true }
         )
         if (typeof result === 'string' && result.trim()) {
@@ -394,16 +398,6 @@ export interface GetContentOptions {
   skipCache?: boolean
 }
 
-/**
- * 抓取一章的正文（可能多页），拼成完整文本。
- *
- * BFS 队列 + 分批并发抓取。
- *   - 队列初始 = [第 1 页 URL]
- *   - while 队列非空且 pages.length < MAX_CONTENT_PAGES：
- *       - 取队列头 MAX_CONCURRENT_PAGES 个，并发抓取
- *       - 每抓一页，抓它的 nextUrls，加入队列
- *   - nextUrlSet 防止重复抓取，不会无限循环
- */
 export async function getContent(
   source: BookSource, chapterUrl: string,
   options: GetContentOptions = {}
@@ -436,10 +430,10 @@ export async function getContent(
     chapter.url = resolvedUrl
   }
 
-  const ctx = { source: engineSource, baseUrl: source.bookSourceUrl || '', book, chapter, nextChapterUrl, result: '' }
+  // 对齐 Legado：ctx.baseUrl = 当前正文页 URL（resolvedUrl），不是 bookSourceUrl
+  const ctx = { source: engineSource, baseUrl: resolvedUrl || source.bookSourceUrl || '', book, chapter, nextChapterUrl, result: '' }
   const nextUrlSet = new Set<string>()
 
-  // ─── 漫画：只抓第一页，不解密，直接返回 HTML ───
   if (isComic) {
     try {
       const firstPage = await fetchAndDecryptPage(source, resolvedUrl, headers, book, ruleObj, ctx, chapter, nextChapterUrl)
@@ -457,13 +451,10 @@ export async function getContent(
     }
   }
 
-  // ─── 普通文本：BFS 抓取所有页 ───
   const pages: { url: string; content: string }[] = []
   const nextChapterKey = nextChapterUrl ? normalizeUrlKey(nextChapterUrl) : ''
   const seenContent = new Set<string>()
 
-  // 同一章的不同分页偶尔会被站点返回相同正文（或重定向到同一地址），
-  // 这里按正文去重，避免阅读时内容重复。
   function addPage(url: string, rawContent: string): void {
     const trimmed = rawContent.trim()
     if (!trimmed || seenContent.has(trimmed)) return
@@ -472,7 +463,6 @@ export async function getContent(
   }
 
   try {
-    // 第一页
     const firstPage = await fetchAndDecryptPage(source, resolvedUrl, headers, book, ruleObj, ctx, chapter, nextChapterUrl)
     if (!firstPage) return '正文获取失败'
     nextUrlSet.add(firstPage.redirectUrl)
@@ -491,7 +481,6 @@ export async function getContent(
     )
     if (firstResult.content) addPage(firstPage.redirectUrl, firstResult.content)
 
-    // BFS 队列：第一页的 nextUrls 作为下一轮
     let pending: string[] = []
     for (const u of firstResult.nextUrls) {
       const trimmed = u.trim()
@@ -503,7 +492,6 @@ export async function getContent(
 
     let reachedNextChapter = false
 
-    // 循环抓取，直到没有下一页或达到 MAX_CONTENT_PAGES
     while (pending.length > 0 && pages.length < MAX_CONTENT_PAGES && !reachedNextChapter) {
       const batch = pending.slice(0, MAX_CONCURRENT_PAGES)
       pending = pending.slice(MAX_CONCURRENT_PAGES)
@@ -541,8 +529,6 @@ export async function getContent(
       for (const r of results) {
         if (!r) continue
 
-        // 第二道防线：即使规则没能过滤掉，抓到的页面如果就是下一章，
-        // 也立即停止，避免把下一章内容拼进本章。
         if (nextChapterKey && normalizeUrlKey(r.url) === nextChapterKey) {
           logInfo('reader', 'frontend', '[正文] 已到达下一章，停止分页抓取')
           reachedNextChapter = true

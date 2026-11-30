@@ -69,7 +69,7 @@ export function useBookDetail(book: Book | null, source: BookSource | null) {
   const bookshelfStore = useBookshelfStore()
   const readerStore = useReaderStore()
   const { handleAndNotify } = useErrorHandler()
-  const { loadedIntro, loadedKind, loadedLastChapter, loadedWordCount, loadedCover, loadBookInfo } = useBookInfo()
+  const { loadedIntro, loadedKind, loadedLastChapter, loadedWordCount, loadedCover, loadedTocUrl, loadedTocHtml, loadBookInfo } = useBookInfo()
   const { chapters, loadingToc, loadTocSmart } = useToc()
   const { showChangeSource, changeSourceResults, changingSource, searchDone, searchTotal, openChangeSource, searchForChange, closeChangeSource } = useChangeSource()
 
@@ -167,7 +167,21 @@ export function useBookDetail(book: Book | null, source: BookSource | null) {
 
     try {
       await Promise.all([loadBookInfo(book, source), loadReadingProgress()])
-      await loadTocSmart(source, book.tocUrl || book.bookUrl, book)
+      // 对齐 Legado WebBook.getChapterListAwait：
+      //   if (book.bookUrl == book.tocUrl && !book.tocHtml.isNullOrEmpty()) {
+      //       BookChapterList.analyzeChapterList(..., body = book.tocHtml, ...)   // 复用详情页 HTML
+      //   } else {
+      //       val res = AnalyzeUrl(mUrl = book.tocUrl, ...).getStrResponseAwait()
+      //       BookChapterList.analyzeChapterList(..., body = res.body, ...)        // 发请求
+      //   }
+      // tocUrl 回落顺序：loadedTocUrl（loadBookInfo 解析结果）→ book.tocUrl → book.bookUrl
+      const tocUrl = loadedTocUrl.value || book.tocUrl || book.bookUrl
+      const isDetailAsToc = tocUrl === book.bookUrl && !!loadedTocHtml.value
+      if (isDetailAsToc) {
+        await loadTocSmart(source, tocUrl, book, loadedTocHtml.value)
+      } else {
+        await loadTocSmart(source, tocUrl, book)
+      }
 
       if (lastChapterId.value !== null && chapters.value.length > 0) {
         const idx = chapters.value.findIndex((c) => c.id === lastChapterId.value)

@@ -30,11 +30,12 @@ export function useToc() {
   async function loadToc(
     source: BookSource,
     tocUrl: string,
-    book?: Book
+    book?: Book,
+    cachedHtml?: string | null,
   ): Promise<Chapter[]> {
     loadingToc.value = true
     try {
-      const result = await fetchToc(source, tocUrl, book)
+      const result = await fetchToc(source, tocUrl, book, cachedHtml)
       chapters.value = result
       return result
     } finally {
@@ -45,11 +46,12 @@ export function useToc() {
   async function loadTocSmart(
     source: BookSource,
     tocUrl: string,
-    book?: Book
+    book?: Book,
+    cachedHtml?: string | null,
   ): Promise<Chapter[]> {
     loadingToc.value = true
     try {
-      const fresh = await fetchToc(source, tocUrl, book)
+      const fresh = await fetchToc(source, tocUrl, book, cachedHtml)
       chapters.value = fresh
       return fresh
     } catch (err) {
@@ -63,7 +65,6 @@ export function useToc() {
           return cached
         }
       }
-      // 修复：记录最终失败原因，便于诊断
       logWarn('reader', 'frontend', '[目录] 缓存也为空，返回空目录')
       chapters.value = []
       return []

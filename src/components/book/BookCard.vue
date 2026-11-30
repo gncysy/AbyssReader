@@ -6,7 +6,7 @@
         :title="book.name"
         :author="book.author"
         :disable-change="true"
-        :base-url="book.bookUrl || null"
+        :origin="book.origin || null"
       />
     </div>
     <div class="book-info">

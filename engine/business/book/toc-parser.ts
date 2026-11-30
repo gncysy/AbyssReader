@@ -73,9 +73,13 @@ export async function parseTocPage(
   const chapters: EngineChapter[] = []
   const nextUrls: string[] = []
 
+  // 对齐 Legado AnalyzeRule.setContent(body).setBaseUrl(baseUrl)：
+  // baseUrl 是当前页 URL（目录页），不是书源 URL。
+  // 书源 URL 可能含非 URL 字符（如 `已整理`），不能当 baseUrl。
+  const effectiveBaseUrl = baseUrl || redirectUrl || bookSource.bookSourceUrl || ''
   const baseCtx: ParseContext = {
     source: bookSource,
-    baseUrl: bookSource.bookSourceUrl || baseUrl,
+    baseUrl: effectiveBaseUrl,
     book: book || {},
     result: body,
   }
@@ -87,9 +91,6 @@ export async function parseTocPage(
   const nextTocUrlRule = getRuleString(tocRule, 'nextTocUrl')
   if (getNextUrl && nextTocUrlRule) {
     try {
-      // 修复：nextTocUrl 是"取 href 属性的 URL 规则"，必须用 getStringList
-      // 返回 string[]，而不是 getElements（返回 DomNode[]，取不到 URL 字符串）。
-      // 原实现里 `typeof item === 'string'` 永远 false，nextUrls 永远为空。
       const results = await evaluator.getStringList(parsedData, nextTocUrlRule, { ...baseCtx, isUrl: true })
       if (Array.isArray(results)) {
         for (const item of results) {

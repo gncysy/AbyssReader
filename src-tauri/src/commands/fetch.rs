@@ -85,6 +85,30 @@ pub async fn download_binary(
     Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }
 
+/// 解析 URL 的 `,{...}` 尾缀为 headers + 其他选项。
+/// 对齐 Legado：封面 URL 可能形如 `https://img/1.jpg,{"headers":{"Referer":"..."}}`
+fn parse_url_options(raw: &str) -> (String, Option<HashMap<String, String>>) {
+    let comma_brace = raw.rfind(",{");
+    let Some(pos) = comma_brace else {
+        return (raw.trim().to_string(), None);
+    };
+    let url = raw[..pos].trim().to_string();
+    let option_str = &raw[pos + 1..];
+    // 尝试直接解析；失败时尝试补 key 的引号（容忍 {headers:{...}} 这种非标准 JSON）
+    let parsed = serde_json::from_str::<serde_json::Value>(option_str).ok().or_else(|| {
+        let fixed = option_str
+            .replace("{headers:", "{\"headers\":")
+            .replace(",headers:", ",\"headers\":")
+            .replace("{method:", "{\"method\":")
+            .replace(",method:", ",\"method\":");
+        serde_json::from_str::<serde_json::Value>(&fixed).ok()
+    });
+    let headers = parsed.as_ref()
+        .and_then(|v| v.get("headers"))
+        .and_then(|h| serde_json::from_value::<HashMap<String, String>>(h.clone()).ok());
+    (url, headers)
+}
+
 #[tauri::command]
 pub async fn proxy_image(url: String, source_json: String) -> Result<String> {
     use base64::Engine;
@@ -96,7 +120,10 @@ pub async fn proxy_image(url: String, source_json: String) -> Result<String> {
     let source: serde_json::Value = serde_json::from_str(&source_json)
         .map_err(|e| crate::error::AbyssError::ParseError(e.to_string()))?;
 
-    let cache_key = crate::utils::md5_hex(url.as_bytes());
+    // 对齐 Legado：解析 URL 的 ,{...} 尾缀作为额外 headers
+    let (clean_url, url_headers) = parse_url_options(&url);
+
+    let cache_key = crate::utils::md5_hex(clean_url.as_bytes());
 
     if let Some(data) = cache::cache_get(CacheCategory::Image, &cache_key) {
         let ct = detect_image_type(&data);
@@ -113,10 +140,18 @@ pub async fn proxy_image(url: String, source_json: String) -> Result<String> {
         .build()
         .map_err(|e| crate::error::AbyssError::NetworkError(e.to_string()))?;
 
-    let mut req = client.get(&url);
+    let mut req = client.get(&clean_url);
+
+    // 基础 headers（UA / Referer / Cookie 等，来自书源）
     let headers = build_headers(&source, false);
     for (k, v) in &headers {
         req = req.header(k.as_str(), v.as_str());
+    }
+    // 叠加 URL 尾缀里的 headers（优先覆盖）
+    if let Some(h) = &url_headers {
+        for (k, v) in h {
+            req = req.header(k.as_str(), v.as_str());
+        }
     }
 
     let response = req

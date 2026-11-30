@@ -1,6 +1,9 @@
 // ============================================
 // polyfill_net — ajax, cookie（对齐 Legado）
 // ============================================
+// 只保留 HTTP 请求相关方法。
+// java.get / java.put 由 core.js 提供（变量读取，chapter_ / book_ / source 桶），
+// 不在此文件覆盖，避免 net.js 后加载时覆盖 core.js 的 javaGet。
 (function() {
     const j = globalThis.java;
 
@@ -48,7 +51,6 @@
             url: function() { return { toString: function() { return parsed.url || originalUrl || ''; } }; },
             body: function() { return parsed.body || ''; },
             toString: function() { return parsed.body || ''; },
-            // 修复：添加 raw() 方法，返回模拟的 okhttp Response 对象
             raw: function() {
                 return {
                     body: function() { return parsed.body || ''; },
@@ -170,20 +172,6 @@
         return makeResponse(raw, urlStr);
     };
 
-    j.get = function(urlStr, headers, timeout) {
-        if (arguments.length === 1 && !/^https?:\/\//i.test(String(urlStr))) {
-            return Deno.core.ops.op_java_get("default", String(urlStr));
-        }
-        const h = headers || {};
-        let url = String(urlStr);
-        if (Object.keys(h).length > 0) {
-            const optionObj = { headers: h };
-            url = url + ',' + JSON.stringify(optionObj);
-        }
-        const raw = Deno.core.ops.op_java_ajax(url);
-        return makeResponse(raw, urlStr);
-    };
-
     j.post = function(urlStr, body, headers, timeout) {
         const h = headers || {};
         const bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
@@ -220,14 +208,6 @@
     j.setCookie = function(url, s) {
         Deno.core.ops.op_java_set_cookie(String(url), String(s));
     };
-    j.putLoginHeader = function(h) { Deno.core.ops.op_java_put('default', 'loginHeader', String(h)); };
-    j.getLoginHeader = function() { return Deno.core.ops.op_java_get('default', 'loginHeader'); };
-    j.getLoginInfoMap = function() {
-        const v = Deno.core.ops.op_java_get('default', 'loginHeader');
-        if (!v) return {};
-        try { return JSON.parse(v.replace(/^#/, '')); } catch(e) { return {}; }
-    };
-    j.putLoginInfo = function(i) { Deno.core.ops.op_java_put('default', 'loginHeader', '#' + i); };
     j.loadCookies = function() { Deno.core.ops.op_java_load_cookies(); };
     j.saveCookies = function() { Deno.core.ops.op_java_save_cookies(); };
     j.loginComplete = function(url, cookieStr) {

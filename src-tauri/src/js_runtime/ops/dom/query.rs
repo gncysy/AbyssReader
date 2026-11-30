@@ -3,24 +3,37 @@
 // ============================================
 
 use deno_core::op2;
-use ego_tree::{NodeId, NodeRef};
-use scraper::{ElementRef, Html, Selector};
+use ego_tree::NodeId;
+use scraper::{ElementRef, Html};
 
+use super::ext_selector::{compile_multi, select_in};
 use super::handle::{current_exec_id, with_table};
-use super::selector::get_selector;
 
-/// 在子树内执行选择：从 root_id 开始（含 root 自身），匹配 selector。
-/// 对齐 Jsoup 语义：Element.select(css) 只在自身子树内选。
-fn select_nodes(html: &Html, root_id: NodeId, selector: &Selector) -> Vec<NodeId> {
-    let root: NodeRef<'_, scraper::node::Node> = match html.tree.get(root_id) {
+/// 在子树内执行选择：从 root_id 开始，匹配 selector。
+/// 对齐 Jsoup 语义：Element.select(css) 只在自身子树内选（不含自身）。
+///
+/// root_id 可能是 Document 节点（org.jsoup.Jsoup.parse 的返回值），
+/// ElementRef::wrap(Document) 返回 None。此时用 descendants 找第一个 Element
+///（通常是 <html>）作为 select_in 的 root。
+fn select_nodes(html: &Html, root_id: NodeId, asts: &[super::ext_selector::SelectorAst]) -> Vec<NodeId> {
+    let root = match html.tree.get(root_id) {
         Some(n) => n,
         None => return Vec::new(),
     };
-    let mut result = Vec::new();
-    for desc in root.descendants() {
-        if let Some(el) = ElementRef::wrap(desc) {
-            if selector.matches(&el) {
-                result.push(desc.id());
+    let root_el = match ElementRef::wrap(root) {
+        Some(e) => e,
+        None => match root.descendants().find_map(ElementRef::wrap) {
+            Some(e) => e,
+            None => return Vec::new(),
+        },
+    };
+    let mut result: Vec<NodeId> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for ast in asts {
+        for el in select_in(root_el, ast) {
+            let id = el.id();
+            if seen.insert(id) {
+                result.push(id);
             }
         }
     }
@@ -32,9 +45,9 @@ fn select_nodes(html: &Html, root_id: NodeId, selector: &Selector) -> Vec<NodeId
 #[serde]
 pub fn op_jsoup_select_in_subtree(handle: u32, node: u32, #[string] css: String) -> Vec<u32> {
     let exec_id = current_exec_id();
-    let selector = match get_selector(&css) {
-        Some(s) => s,
-        None => return Vec::new(),
+    let asts = match compile_multi(&css) {
+        Ok(a) => a,
+        Err(_) => return Vec::new(),
     };
     with_table(|t| {
         if !t.owns(handle, exec_id) {
@@ -48,7 +61,7 @@ pub fn op_jsoup_select_in_subtree(handle: u32, node: u32, #[string] css: String)
             Some(id) => id,
             None => return Vec::new(),
         };
-        let ids = select_nodes(entry.html(), root_id, &selector);
+        let ids = select_nodes(entry.html(), root_id, &asts);
         ids.into_iter().map(|id| entry.encode_node(id)).collect()
     })
 }
@@ -58,9 +71,9 @@ pub fn op_jsoup_select_in_subtree(handle: u32, node: u32, #[string] css: String)
 #[serde]
 pub fn op_jsoup_select_all(handle: u32, #[string] css: String) -> Vec<u32> {
     let exec_id = current_exec_id();
-    let selector = match get_selector(&css) {
-        Some(s) => s,
-        None => return Vec::new(),
+    let asts = match compile_multi(&css) {
+        Ok(a) => a,
+        Err(_) => return Vec::new(),
     };
     with_table(|t| {
         if !t.owns(handle, exec_id) {
@@ -71,7 +84,7 @@ pub fn op_jsoup_select_all(handle: u32, #[string] css: String) -> Vec<u32> {
             None => return Vec::new(),
         };
         let root_id = entry.html().tree.root().id();
-        let ids = select_nodes(entry.html(), root_id, &selector);
+        let ids = select_nodes(entry.html(), root_id, &asts);
         ids.into_iter().map(|id| entry.encode_node(id)).collect()
     })
 }
@@ -80,9 +93,9 @@ pub fn op_jsoup_select_all(handle: u32, #[string] css: String) -> Vec<u32> {
 #[op2(fast)]
 pub fn op_jsoup_size(handle: u32, node: u32, #[string] css: String) -> u32 {
     let exec_id = current_exec_id();
-    let selector = match get_selector(&css) {
-        Some(s) => s,
-        None => return 0,
+    let asts = match compile_multi(&css) {
+        Ok(a) => a,
+        Err(_) => return 0,
     };
     with_table(|t| {
         if !t.owns(handle, exec_id) {
@@ -96,7 +109,7 @@ pub fn op_jsoup_size(handle: u32, node: u32, #[string] css: String) -> u32 {
             Some(id) => id,
             None => return 0,
         };
-        select_nodes(entry.html(), root_id, &selector).len() as u32
+        select_nodes(entry.html(), root_id, &asts).len() as u32
     })
 }
 
@@ -105,9 +118,9 @@ pub fn op_jsoup_size(handle: u32, node: u32, #[string] css: String) -> u32 {
 #[serde]
 pub fn op_jsoup_each_text(handle: u32, node: u32, #[string] css: String) -> Vec<String> {
     let exec_id = current_exec_id();
-    let selector = match get_selector(&css) {
-        Some(s) => s,
-        None => return Vec::new(),
+    let asts = match compile_multi(&css) {
+        Ok(a) => a,
+        Err(_) => return Vec::new(),
     };
     with_table(|t| {
         if !t.owns(handle, exec_id) {
@@ -121,7 +134,7 @@ pub fn op_jsoup_each_text(handle: u32, node: u32, #[string] css: String) -> Vec<
             Some(id) => id,
             None => return Vec::new(),
         };
-        let ids = select_nodes(entry.html(), root_id, &selector);
+        let ids = select_nodes(entry.html(), root_id, &asts);
         let html = entry.html();
         ids.into_iter()
             .map(|id| match html.tree.get(id).and_then(ElementRef::wrap) {

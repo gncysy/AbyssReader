@@ -4,6 +4,7 @@
 // ============================================
 
 import { resolveUrl } from '../../index.js'
+import { getAbsoluteURL } from '../../utils/url.js'
 import type { EngineBook, EngineBookSource, ParseContext } from '../../types.js'
 
 export interface RuleEvaluator {
@@ -32,10 +33,6 @@ function getRuleString(rule: Record<string, unknown> | null | undefined, key: st
   return typeof val === 'string' ? val : ''
 }
 
-/**
- * 局部日志辅助：engine 是纯函数层，不 import 日志系统。
- * 通过全局 console 输出，由 services 层的日志桥接重定向。
- */
 function debugLog(message: string): void {
   if (typeof console !== 'undefined' && typeof console.debug === 'function') {
     console.debug(`[engine:bookInfo] ${message}`)
@@ -53,6 +50,9 @@ export async function parseBookInfo(
   if (!rule) return {}
 
   const bookPlaceholder: Partial<EngineBook> = {}
+  // 对齐 Legado AnalyzeRule.setContent(body).setBaseUrl(baseUrl)：
+  // baseUrl = 详情页最终重定向 URL（finalRedirectUrl），不是 bookSourceUrl。
+  // bookSourceUrl 可能含非 URL 标记（如 `已整理`），不能作为 @js: 的 baseUrl。
   const ctx: ParseContext = { source, baseUrl: finalRedirectUrl, result: html, book: bookPlaceholder }
   let workingHtml = html
 
@@ -154,14 +154,21 @@ export async function parseBookInfo(
     debugLog(`intro 规则执行失败: ${msg}`)
   }
 
+  // ── 封面：严格对齐 Legado ──
+  // Legado: analyzeRule.getString(infoRule.coverUrl)
+  //   → if (it.isNotEmpty()) book.coverUrl = NetworkUtils.getAbsoluteURL(redirectUrl, it)
+  // 关键点：
+  //   1. 用 getString（isUrl=false），不是 getString(isUrl=true)
+  //   2. 空串 → 不设置 coverUrl（保持 undefined/null）
+  //   3. getAbsoluteURL 以 redirectUrl 为 base，保留 ,{...} 尾缀
+  //   4. 不取 firstLine，不剥离 ,{...} 尾缀
   let coverUrl: string | null = null
   try {
     const coverRule = getRuleString(rule, 'coverUrl')
     if (coverRule) {
       const rawCover = (await evaluator.getString(workingHtml, coverRule, ctx)) || ''
-      if (rawCover && !isHtmlContent(rawCover)) {
-        const firstLine = rawCover.split('\n')[0]?.trim() || rawCover
-        coverUrl = resolveUrl(firstLine, finalRedirectUrl)
+      if (rawCover.trim()) {
+        coverUrl = getAbsoluteURL(finalRedirectUrl, rawCover)
       }
     }
   } catch (e: unknown) {
