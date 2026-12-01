@@ -486,6 +486,15 @@ export async function fetchTocFromNetwork(
 
     logInfo('engine', 'frontend', `[目录] 开始解析 listRule 类型=${shouldExecuteInDeno(listRule) ? 'deno' : 'pure'} html长度=${html.length}`)
     logInfo('engine', 'frontend', `[目录] listRule 前100=${listRule.substring(0, 100).replace(/\n/g, ' ')}`)
+    {
+      const aRegex = /<a[^>]+href="([^"]+)"[^>]*>/g
+      const hrefs: string[] = []
+      let m: RegExpExecArray | null
+      while ((m = aRegex.exec(html)) !== null && hrefs.length < 20) {
+        if (m[1]) hrefs.push(m[1])
+      }
+      logInfo('engine', 'frontend', `[目录] HTML 前20个 a href=${JSON.stringify(hrefs)}`)
+    }
 
     if (shouldExecuteInDeno(listRule)) {
       const response = await evaluateRule(listRule, html, {
@@ -615,3 +624,4 @@ export async function fetchToc(
   }
   return fetchTocFromNetwork(source, tocUrl, book, cachedHtml)
 }
+

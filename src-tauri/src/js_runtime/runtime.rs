@@ -262,7 +262,7 @@ fn wrap_user_code(code: &str) -> String {
         __execResult = undefined;
     }}
     if (__execResult === null || __execResult === undefined) {{
-        return undefined;
+        return "undefined";
     }}
     if (Array.isArray(__execResult)) {{
         try {{
@@ -275,7 +275,7 @@ fn wrap_user_code(code: &str) -> String {
         if (typeof globalThis.__abyss_is_dom_object === 'function'
             && globalThis.__abyss_is_dom_object(__execResult)) {{
             try {{
-                return String(__execResult);
+                return JSON.stringify(__execResult);
             }} catch (e) {{
                 return undefined;
             }}
@@ -410,16 +410,8 @@ fn execute_impl(rt: &mut JsRuntime, code: &str, context_json: &str) -> Result<St
     } catch (e) {}
 
     var _hasRuleName = (typeof D.ruleName === 'string' && D.ruleName.length > 0);
-    if (typeof Deno !== 'undefined' && Deno.core && Deno.core.ops && Deno.core.ops.op_java_emit_log) {
-        var _getSrc = globalThis.java && globalThis.java.get ? String(globalThis.java.get).substring(0, 80) : 'no-get';
-        Deno.core.ops.op_java_emit_log('info', '[setup] ruleName=' + (_hasRuleName ? D.ruleName : 'undefined') + ' java.get.name=' + (globalThis.java && globalThis.java.get ? (globalThis.java.get.name || 'anon') : 'undefined') + ' java.get.src=' + _getSrc.replace(/\n/g, ' '));
-    }
     if (_hasRuleName && typeof globalThis.__createRegexJsExtensions === 'function') {
         globalThis.java = globalThis.__createRegexJsExtensions(D.ruleName);
-        if (typeof Deno !== 'undefined' && Deno.core && Deno.core.ops && Deno.core.ops.op_java_emit_log) {
-            var _getSrc2 = globalThis.java && globalThis.java.get ? String(globalThis.java.get).substring(0, 80) : 'no-get';
-            Deno.core.ops.op_java_emit_log('info', '[setup] java 已替换，java.get.src=' + _getSrc2.replace(/\n/g, ' '));
-        }
     }
 })();
 "#;

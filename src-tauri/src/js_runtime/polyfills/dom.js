@@ -1,13 +1,6 @@
 // ============================================
 // polyfill_dom — Jsoup DOM API（句柄式）
 // ============================================
-//
-// 对齐 Jsoup 语义：
-// - Element 持有 (tree_handle, node_id)，不是 HTML 字符串
-// - 所有操作通过 op 传递句柄，Rust 侧在树上直接执行
-// - 零拷贝：一次 parse，多次操作
-//
-// JSONPath 已拆出到 jsonpath.js，本文件只管 DOM。
 
 (function() {
   'use strict';
@@ -33,7 +26,18 @@
   function Element(treeHandle, nodeId) {
     this._treeHandle = treeHandle;
     this._nodeId = nodeId;
+    this._nodeIds = [nodeId];
+    makeIterable(this);
   }
+
+  Element.prototype.size = function() {
+    return 1;
+  };
+
+  Element.prototype.get = function(i) {
+    if (i !== 0) return null;
+    return this;
+  };
 
   Element.prototype.select = function(css) {
     var nodeIds = Deno.core.ops.op_jsoup_select_in_subtree(this._treeHandle, this._nodeId, String(css || ''));
@@ -58,6 +62,15 @@
 
   Element.prototype.toString = function() {
     return this.outerHtml();
+  };
+
+  Element.prototype.toJSON = function() {
+    return {
+      tag: this.tagName(),
+      textContent: this.text(),
+      outerHTML: this.outerHtml(),
+      attrs: {}
+    };
   };
 
   Element.prototype.attr = function(name) {
@@ -225,7 +238,15 @@
   };
 
   Elements.prototype.toString = function() {
-    return this.outerHtml();
+    return "Elements(size=" + this.size() + ")";
+  };
+
+  Elements.prototype.toJSON = function() {
+    var arr = [];
+    for (var i = 0; i < this._nodeIds.length; i++) {
+      arr.push(this.get(i).toJSON());
+    }
+    return arr;
   };
 
   Elements.prototype.attr = function(name) {
@@ -335,7 +356,6 @@
     return v instanceof Element || v instanceof Elements;
   };
 
-  // 合并到 Packages（与 jsonpath.js / packages.js 协作，不覆盖已存在字段）
   globalThis.Packages = globalThis.Packages || {};
   globalThis.Packages.org = globalThis.Packages.org || {};
   globalThis.Packages.org.jsoup = {

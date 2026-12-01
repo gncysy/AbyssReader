@@ -150,12 +150,6 @@ function resolveAbsoluteUrl(str, baseUrl) {
     }
 }
 
-function emitDiag(tag, msg) {
-    try {
-        Deno.core.ops.op_java_emit_log('info', '[' + tag + '] ' + msg);
-    } catch (e) {}
-}
-
 function javaPut(key, value) {
     var k = String(key);
     var v = String(value);
@@ -165,16 +159,13 @@ function javaPut(key, value) {
     var bookKey = book.bookUrl || '';
     if (chapterKey) {
         Deno.core.ops.op_java_put('chapter_' + chapterKey, k, v);
-        if (k === 'ba') emitDiag('javaPut', 'ba="' + v + '" bucket=chapter_' + chapterKey);
         return v;
     }
     if (bookKey) {
         Deno.core.ops.op_java_put('book_' + bookKey, k, v);
-        if (k === 'ba') emitDiag('javaPut', 'ba="' + v + '" bucket=book_' + bookKey);
         return v;
     }
     Deno.core.ops.op_java_put('source', k, v);
-    if (k === 'ba') emitDiag('javaPut', 'ba="' + v + '" bucket=source');
     return v;
 }
 
@@ -184,33 +175,27 @@ function javaGet(key) {
     var book = globalThis.book || {};
     var chapterKey = chapter.chapterUrl || chapter.url || '';
     var bookKey = book.bookUrl || '';
-    emitDiag('javaGet', 'key="' + k + '" chapterKey="' + chapterKey + '" bookKey="' + bookKey + '"');
-    var trail = [];
     if (chapterKey) {
         var vChapter = Deno.core.ops.op_java_get('chapter_' + chapterKey, k);
-        trail.push('chapter_' + chapterKey + '=' + JSON.stringify(vChapter));
-        if (vChapter) {
-            if (k === 'ba') emitDiag('javaGet', 'ba="' + vChapter + '" from chapter_' + chapterKey + ' trail=' + trail.join(','));
-            return vChapter;
-        }
+        if (vChapter) return vChapter;
     }
     if (bookKey) {
         var vBook = Deno.core.ops.op_java_get('book_' + bookKey, k);
-        trail.push('book_' + bookKey + '=' + JSON.stringify(vBook));
-        if (vBook) {
-            if (k === 'ba') emitDiag('javaGet', 'ba="' + vBook + '" from book_' + bookKey + ' trail=' + trail.join(','));
-            return vBook;
-        }
+        if (vBook) return vBook;
     }
-    var vSource = Deno.core.ops.op_java_get('source', k) || '';
-    trail.push('source=' + JSON.stringify(vSource));
-    if (k === 'ba') emitDiag('javaGet', 'ba="' + vSource + '" from source trail=' + trail.join(','));
-    return vSource;
+    return Deno.core.ops.op_java_get('source', k) || '';
+}
+
+function isAttributeName(rule) {
+    if (!rule) return false;
+    if (/[\s>.#\[\]:@]/.test(rule)) return false;
+    return true;
 }
 
 Object.assign(globalThis.java, {
     put: javaPut,
     get: javaGet,
+    __getVariable: javaGet,
 
     setString: function(key, value) {
         return javaPut(key, value);
@@ -654,13 +639,21 @@ Object.assign(globalThis.java, {
     getString: function(rule, isUrl) {
         try {
             var ctx = getSandboxContext();
-            var nodeIds = Deno.core.ops.op_jsoup_select_in_subtree(ctx.handle, ctx.root, String(rule || ''));
-            if (nodeIds.length === 0) return '';
-            var text = Deno.core.ops.op_jsoup_text(ctx.handle, nodeIds[0]) || '';
-            if (isUrl === true) {
-                return resolveAbsoluteUrl(text, getSandboxBaseUrl());
+            var ruleStr = String(rule || '');
+            if (isAttributeName(ruleStr)) {
+                var text = Deno.core.ops.op_jsoup_attr(ctx.handle, ctx.root, ruleStr);
+                if (isUrl === true) {
+                    return resolveAbsoluteUrl(text, getSandboxBaseUrl());
+                }
+                return text;
             }
-            return text;
+            var nodeIds = Deno.core.ops.op_jsoup_select_in_subtree(ctx.handle, ctx.root, ruleStr);
+            if (nodeIds.length === 0) return '';
+            var text2 = Deno.core.ops.op_jsoup_text(ctx.handle, nodeIds[0]) || '';
+            if (isUrl === true) {
+                return resolveAbsoluteUrl(text2, getSandboxBaseUrl());
+            }
+            return text2;
         } catch(e) {
             return '';
         }

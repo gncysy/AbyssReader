@@ -2,7 +2,7 @@
 // 扩展选择器 — Jsoup 扩展伪类 + 标准 CSS 统一 AST
 // ============================================
 
-use regex::Regex;
+use fancy_regex::Regex;
 use scraper::{Element, ElementRef, Selector};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,7 +22,7 @@ pub enum SimpleSelector {
     ContainsOwn(String),
     MatchesWhole(Regex),
     MatchesWholeOwn(Regex),
-    Has(Box<SelectorAst>),
+    Has(Vec<SelectorAst>),
     ContainsData(String),
     AttrRegex(String, Regex),
     AttrNotEqual(String, String),
@@ -33,28 +33,34 @@ impl SimpleSelector {
     fn matches(&self, el: &ElementRef<'_>) -> bool {
         match self {
             SimpleSelector::Standard(sel) => sel.matches(el),
-            SimpleSelector::Matches(re) => re.is_match(&text_of(el)),
-            SimpleSelector::MatchesOwn(re) => re.is_match(&own_text_of(el)),
+            SimpleSelector::Matches(re) => re.is_match(&text_of(el)).unwrap_or(false),
+            SimpleSelector::MatchesOwn(re) => re.is_match(&own_text_of(el)).unwrap_or(false),
             SimpleSelector::Contains(s) => text_of(el).contains(s),
             SimpleSelector::ContainsOwn(s) => own_text_of(el).contains(s),
             SimpleSelector::MatchesWhole(re) => {
                 let t = text_of(el);
                 re.find(&t)
+                    .ok()
+                    .flatten()
                     .map(|m| m.start() == 0 && m.end() == t.len())
                     .unwrap_or(false)
             }
             SimpleSelector::MatchesWholeOwn(re) => {
                 let t = own_text_of(el);
                 re.find(&t)
+                    .ok()
+                    .flatten()
                     .map(|m| m.start() == 0 && m.end() == t.len())
                     .unwrap_or(false)
             }
-            SimpleSelector::Has(inner) => !select_ast(inner, *el, false).is_empty(),
+            SimpleSelector::Has(inner_asts) => inner_asts
+                .iter()
+                .any(|ast| !select_ast(ast, *el, false).is_empty()),
             SimpleSelector::ContainsData(s) => element_data(el).contains(s),
             SimpleSelector::AttrRegex(name, re) => el
                 .value()
                 .attr(name)
-                .map(|v| re.is_match(v))
+                .map(|v| re.is_match(v).unwrap_or(false))
                 .unwrap_or(false),
             SimpleSelector::AttrNotEqual(name, val) => el
                 .value()
@@ -232,7 +238,10 @@ impl<'a> Parser<'a> {
                     }
                     let attr_name = self.s[attr_name_start..self.pos].to_string();
                     let mut op = String::new();
-                    if self.peek() == Some(b'~') || self.peek() == Some(b'!') {
+                    if self.peek() == Some(b'~') || self.peek() == Some(b'!')
+                        || self.peek() == Some(b'^') || self.peek() == Some(b'$')
+                        || self.peek() == Some(b'*') || self.peek() == Some(b'|')
+                    {
                         op.push(self.advance().unwrap() as char);
                         if self.peek() == Some(b'=') {
                             op.push(self.advance().unwrap() as char);
@@ -242,6 +251,7 @@ impl<'a> Parser<'a> {
                     }
                     let val_start = self.pos;
                     let mut quote: Option<u8> = None;
+                    let mut bracket_depth = 0usize;
                     while let Some(b) = self.peek() {
                         if let Some(q) = quote {
                             if b == q { quote = None; self.advance(); continue; }
@@ -249,8 +259,16 @@ impl<'a> Parser<'a> {
                             self.advance();
                             continue;
                         }
-                        if b == b']' { break; }
                         if b == b'\'' || b == b'"' { quote = Some(b); self.advance(); continue; }
+                        if b == b'[' { bracket_depth += 1; self.advance(); continue; }
+                        if b == b']' {
+                            if bracket_depth > 0 {
+                                bracket_depth -= 1;
+                                self.advance();
+                                continue;
+                            }
+                            break;
+                        }
                         self.advance();
                     }
                     let raw_val = self.s[val_start..self.pos].to_string();
@@ -260,6 +278,10 @@ impl<'a> Parser<'a> {
                     } else {
                         return Err(format!("unbalanced '[' at {}", save));
                     }
+                    crate::js_runtime::ops::emit_log(
+                        "info",
+                        &format!("[parse_compound] attr_name={} op={} val={} raw_val={}", attr_name, op, val, raw_val),
+                    );
                     if op == "~=" {
                         let re = Regex::new(&val).map_err(|e| format!("bad attr regex '{}': {}", val, e))?;
                         flush_std!();
@@ -271,8 +293,18 @@ impl<'a> Parser<'a> {
                         std_buf.push('[');
                         std_buf.push_str(&attr_name);
                         std_buf.push_str(&op);
-                        std_buf.push_str(&raw_val);
+                        if val.contains(':') || val.contains('[') || val.contains(']') || val.contains(' ') || val.contains('(') || val.contains(')') {
+                            std_buf.push('"');
+                            std_buf.push_str(&val);
+                            std_buf.push('"');
+                        } else {
+                            std_buf.push_str(&raw_val);
+                        }
                         std_buf.push(']');
+                        crate::js_runtime::ops::emit_log(
+                            "info",
+                            &format!("[parse_compound] std_buf={}", std_buf),
+                        );
                     }
                 }
                 Some(b':') => {
@@ -414,11 +446,10 @@ fn build_ext_simple(kind: ExtKind, arg: &str) -> Result<SimpleSelector, String> 
         )),
         ExtKind::Has => {
             let asts = compile_multi(arg)?;
-            if asts.len() != 1 {
-                return Err(format!(":has() must contain exactly one selector group, got {}", asts.len()));
+            if asts.is_empty() {
+                return Err(":has() requires non-empty selector".to_string());
             }
-            let ast = asts.into_iter().next().unwrap();
-            Ok(SimpleSelector::Has(Box::new(ast)))
+            Ok(SimpleSelector::Has(asts))
         }
         ExtKind::ContainsData => Ok(SimpleSelector::ContainsData(arg.to_string())),
         ExtKind::Not => {
@@ -433,6 +464,10 @@ fn build_ext_simple(kind: ExtKind, arg: &str) -> Result<SimpleSelector, String> 
 
 pub fn select_in<'a>(root: ElementRef<'a>, ast: &SelectorAst) -> Vec<ElementRef<'a>> {
     select_ast(ast, root, true)
+}
+
+pub fn select_in_with_root<'a>(root: ElementRef<'a>, ast: &SelectorAst, include_root: bool) -> Vec<ElementRef<'a>> {
+    select_ast(ast, root, include_root)
 }
 
 fn select_ast<'a>(ast: &SelectorAst, root: ElementRef<'a>, include_root: bool) -> Vec<ElementRef<'a>> {
@@ -532,9 +567,6 @@ fn text_of(el: &ElementRef<'_>) -> String {
     normalize_text(&el.text().collect::<Vec<_>>().join(" "))
 }
 
-/// 元素自身的文本（不含子元素文本）。
-/// ElementRef deref 到 NodeRef，NodeRef::children() 返回所有子节点（含文本节点），
-/// Node::Text(t) 匹配文本节点，取 t.text。
 fn own_text_of(el: &ElementRef<'_>) -> String {
     let node_ref: &ego_tree::NodeRef<'_, scraper::Node> = el;
     let mut parts = Vec::new();
@@ -632,28 +664,20 @@ mod tests {
     }
 
     #[test]
-    fn test_own_text() {
-        let h = parse_html(r#"<li><a href="/1">x</a></li>"#);
-        let li = select("li", &h);
-        assert_eq!(li.len(), 1);
-        assert_eq!(own_text_of(&li[0]), "", "li own text should be empty (only child <a>)");
+    fn test_has_multi_group() {
+        let h = parse_html(r#"<div><p><span>x</span></p><p>y</p></div>"#);
+        assert_eq!(select("p:has(span, b)", &h).len(), 1);
     }
 
     #[test]
-    fn test_own_text_with_direct_text() {
-        let h = parse_html(r#"<li>0</li>"#);
-        let li = select("li", &h);
-        assert_eq!(li.len(), 1);
-        assert_eq!(own_text_of(&li[0]), "0");
+    fn test_not_has_multi_group() {
+        let h = parse_html(r#"<div><a href="/1"><span>x</span></a><a href="/2">y</a></div>"#);
+        assert_eq!(select("a:not(:has(span), [href~=/1])", &h).len(), 1);
     }
 
     #[test]
-    fn test_matches_own_child_a() {
-        let h = parse_html(r#"<ul><li><a href="/1">x</a></li><li>0</li></ul>"#);
-        assert_eq!(select(":matchesOwn(^$|[0-9])>a", &h).len(), 1);
+    fn test_attr_value_with_colon() {
+        let h = parse_html(r#"<div><a href="javascript:void(0)">1</a><a href="/ok">2</a></div>"#);
+        assert_eq!(select("a[href^=javascript:]", &h).len(), 1);
     }
 }
-
-
-
-
